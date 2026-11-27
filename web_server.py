@@ -693,6 +693,60 @@ async def handle_player_page(request: web.Request) -> web.Response:
     )
 
 
+_play_query_locks: dict[str, asyncio.Lock] = {}
+_play_query_cache: dict[str, tuple[str, str, int]] = {}
+
+
+async def handle_audio_play_query(request: web.Request) -> web.StreamResponse:
+    """Resolve a song query via YTMusic/JioSaavn/yt-dlp on demand and serve the cached MP3 for Highrise PlayMusicURL."""
+    import hashlib
+    from music import search_track_sync, download_track_audio_sync
+
+    q = (request.query.get("q") or "").strip()
+    requester = (request.query.get("req") or "Guest").strip() or "Guest"
+    if not q:
+        return web.Response(status=400, text="Missing ?q= query parameter")
+
+    norm_key = q.lower()
+    lock = _play_query_locks.get(norm_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _play_query_locks[norm_key] = lock
+
+    async with lock:
+        cached = _play_query_cache.get(norm_key)
+        mp3_path = cached[0] if cached else None
+        if not mp3_path or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) <= 10000:
+            def _fetch_sync():
+                track = search_track_sync(q, requester=requester)
+                if track:
+                    path = download_track_audio_sync(
+                        track.title, track.id, track.query or q, track.duration_sec, track.artist
+                    )
+                    if path and os.path.exists(path) and os.path.getsize(path) > 10000:
+                        return path, track.title, int(track.duration_sec or 210)
+                fallback_id = "q_" + hashlib.md5(norm_key.encode("utf-8")).hexdigest()[:12]
+                path = download_track_audio_sync(q, fallback_id, q, 0, "")
+                if path and os.path.exists(path) and os.path.getsize(path) > 10000:
+                    return path, q, 210
+                return None
+
+            res = await asyncio.to_thread(_fetch_sync)
+            if not res:
+                return web.Response(status=404, text=f"Could not resolve song: {q}")
+            _play_query_cache[norm_key] = res
+            mp3_path = res[0]
+
+    return web.FileResponse(
+        mp3_path,
+        headers={
+            "Content-Type": "audio/mpeg",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
+
 async def handle_audio_current(request: web.Request) -> web.StreamResponse:
     """Stream directly for Highrise in-room radio player without 302 redirect."""
     return await handle_radio_stream(request)
@@ -6111,6 +6165,8 @@ def create_app() -> web.Application:
     app.router.add_get("/api/casino", handle_casino_api)
     app.router.add_get("/api/bot-wardrobe", handle_bot_wardrobe_api)
     app.router.add_post("/api/bot-outfit", handle_bot_outfit_post)
+    app.router.add_get("/audio/play.mp3", handle_audio_play_query)
+    app.router.add_get("/audio/play", handle_audio_play_query)
     app.router.add_get("/audio/current.mp3", handle_audio_current)
     app.router.add_get("/audio/current", handle_audio_current)
     app.router.add_get("/radio.mp3", handle_radio_stream)
