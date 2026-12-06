@@ -695,12 +695,40 @@ async def handle_player_page(request: web.Request) -> web.Response:
 
 _play_query_locks: dict[str, asyncio.Lock] = {}
 _play_query_cache: dict[str, tuple[str, str, int]] = {}
+_cache_v2_checked = False
+
+
+def _ensure_og_cache_v2():
+    """Purge any pre-v2 cached MP3 files once so previously cached remixes are never re-served."""
+    global _cache_v2_checked
+    if _cache_v2_checked:
+        return
+    _cache_v2_checked = True
+    cache_dir = "cache"
+    marker = os.path.join(cache_dir, ".og_v2")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        if not os.path.exists(marker):
+            for fname in os.listdir(cache_dir):
+                if fname.endswith((".mp3", ".m4a", ".webm", ".opus")):
+                    try:
+                        os.remove(os.path.join(cache_dir, fname))
+                    except Exception:
+                        pass
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("og_v2\n")
+            _play_query_cache.clear()
+            logger.info("[WebServer] Cleared legacy audio cache for OG track verification (v2).")
+    except Exception as e:
+        logger.warning(f"[WebServer] Could not verify cache v2 marker: {e}")
 
 
 async def handle_audio_play_query(request: web.Request) -> web.StreamResponse:
-    """Resolve a song query via YTMusic/JioSaavn/yt-dlp on demand and serve the cached MP3 for Highrise PlayMusicURL."""
+    """Resolve a song query via canonical OG track search/download and serve the cached MP3 for Highrise PlayMusicURL."""
     import hashlib
     from music import search_track_sync, download_track_audio_sync
+
+    _ensure_og_cache_v2()
 
     q = (request.query.get("q") or "").strip()
     requester = (request.query.get("req") or "Guest").strip() or "Guest"

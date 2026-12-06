@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import math
@@ -28,22 +29,44 @@ def get_ytmusic():
 # Stop words ignored during word-overlap matching
 STOP_WORDS = {"the", "a", "an", "of", "in", "and", "or", "ft", "feat", "to", "is", "song", "video", "by", "from"}
 
-# Official record labels, publishing houses, and verified music entities
-OFFICIAL_CHANNELS = {
-    "t-series", "tseries", "saregama music", "saregama", "sony music india", "sony music",
-    "zee music company", "zeemusiccompany", "yrf", "svf", "tips official", "speed records",
-    "warner music", "universal music", "vevo", "atlantic records", "republic records",
-    "columbia records", "interscope", "def jam", "geffen records", "rca records",
-    "capitol records", "epic records", "island records", "virgin records"
+# Explicit remix/edit phrases requested by a user
+USER_VARIANT_WORDS = {
+    "remix", "re-mix", "mashup", "lofi", "lo-fi", "slowed", "reverb", "8d", "3d",
+    "nightcore", "sped up", "speed up", "spedup", "cover", "live", "acoustic",
+    "unplugged", "dj", "instrumental", "karaoke", "bootleg", "rework", "flip",
+    "phonk", "reprise", "bass boosted"
 }
 
-# Buzzwords that indicate non-standard, altered, or promotional variants
+# Buzzwords that indicate non-standard, altered, cover, or promotional variants
 REMIX_INDICATORS = {
-    "remix", "re-mix", "mix", "slowed", "reverb", "lofi", "lo-fi", "8d", "bass boosted",
-    "mashup", "club", "dj", "cover", "acoustic", "live", "concert", "reaction", "teaser",
-    "trailer", "status", "ringtone", "short", "shorts", "instrumental", "karaoke", "speed up",
-    "sped up", "nightcore"
+    "remix", "re-mix", "mix", "slowed", "reverb", "lofi", "lo-fi", "8d", "3d",
+    "bass", "bass boosted", "mashup", "club", "dj", "cover", "acoustic", "unplugged",
+    "live", "concert", "reaction", "teaser", "trailer", "status", "ringtone",
+    "short", "shorts", "instrumental", "karaoke", "speed up", "sped up", "spedup",
+    "nightcore", "bootleg", "rework", "flip", "tribute", "phonk", "reprise",
+    "type beat", "prod", "originally performed", "made famous", "in the style of",
+    "female version", "male version", "vip mix"
 }
+
+
+def user_requested_variant(query: str) -> bool:
+    """Return True only when the user's query explicitly asks for a remix/cover/lofi variant."""
+    q_lower = (query or "").lower()
+    return any(re.search(r"\b" + re.escape(w) + r"\b", q_lower) for w in USER_VARIANT_WORDS)
+
+
+def has_unwanted_variant(candidate_text: str, query: str) -> bool:
+    """Detect whether candidate metadata contains remix/cover/altered-version markers not present in query."""
+    if not candidate_text or user_requested_variant(query):
+        return False
+    text_lower = html.unescape(candidate_text).lower()
+    q_lower = (query or "").lower()
+    for ind in REMIX_INDICATORS:
+        if re.search(r"\b" + re.escape(ind) + r"\b", text_lower):
+            # Allow words like 'club' or 'live' when the song title/query itself contains that word
+            if not re.search(r"\b" + re.escape(ind) + r"\b", q_lower):
+                return True
+    return False
 
 
 @dataclass
@@ -98,7 +121,7 @@ def parse_view_count(text: str) -> int:
 def score_youtube_candidate(c: dict, query: str) -> float:
     """Calculate composite canonical score for a candidate video. Higher score = more authentic/accepted."""
     q_lower = query.lower().strip()
-    user_wants_remix = any(rw in q_lower for rw in ["remix", "mashup", "lofi", "slowed", "reverb", "cover", "live", "acoustic"])
+    user_wants_remix = user_requested_variant(query)
     
     q_words = set(re.findall(r"\w+", q_lower)) - STOP_WORDS
     if not q_words:
@@ -149,10 +172,9 @@ def score_youtube_candidate(c: dict, query: str) -> float:
     if views > 0:
         score += math.log10(views) * 10.0
 
-    # 6. Remix / Unwanted Variant Penalty (-120 points)
-    has_remix_word = any(re.search(r"\b" + re.escape(rw) + r"\b", title) for rw in REMIX_INDICATORS)
-    if has_remix_word and not user_wants_remix:
-        score -= 120.0
+    # 6. Remix / Unwanted Variant Penalty (-200 points in title or channel)
+    if not user_wants_remix and (has_unwanted_variant(title, query) or has_unwanted_variant(channel, query)):
+        score -= 200.0
 
     return score
 
@@ -356,62 +378,89 @@ def search_ytmusic_sync(query: str, requester: str = "Anonymous") -> Track | Non
                 query=query,
             )
 
-    user_wants_remix = any(
-        rw in query.lower()
-        for rw in ["remix", "mashup", "lofi", "slowed", "reverb", "cover", "live", "acoustic", "mix", "dj"]
-    )
+    user_wants_remix = user_requested_variant(query)
 
     yt = get_ytmusic()
     if yt:
         try:
-            results = yt.search(query, filter="songs")
-            if not results:
-                results = yt.search(query)
+            q_clean = clean_search_query(query).lower()
+            q_words = set(re.findall(r"\w+", q_clean)) - STOP_WORDS
+            if not q_words:
+                q_words = set(re.findall(r"\w+", query.lower()))
 
-            candidates = []
-            for s in (results or []):
-                v_id = s.get("videoId")
-                if not v_id:
-                    continue
-                title = s.get("title") or ""
-                artists_list = [a.get("name") for a in s.get("artists", []) if a.get("name")]
-                artist_str = ", ".join(artists_list)
-                album_str = s.get("album", {}).get("name") if s.get("album") else ""
-                dur_sec = s.get("duration_seconds")
-                dur_str = s.get("duration") or "3:30"
-                if not dur_sec:
-                    dur_sec = parse_duration_str(dur_str)
+            def _score_ytm_results(results_list: list) -> list:
+                scored = []
+                for rank, s in enumerate(results_list or []):
+                    v_id = s.get("videoId")
+                    if not v_id:
+                        continue
+                    title = (s.get("title") or "").strip()
+                    artists_list = [a.get("name") for a in s.get("artists", []) if a.get("name")]
+                    artist_str = ", ".join(artists_list)
+                    album_str = (s.get("album") or {}).get("name") if isinstance(s.get("album"), dict) else ""
+                    dur_sec = s.get("duration_seconds")
+                    dur_str = s.get("duration") or "3:30"
+                    if not dur_sec:
+                        dur_sec = parse_duration_str(dur_str)
+                    dur_sec = int(dur_sec or 0)
 
-                # Check if this result is an unwanted remix
-                title_lower = title.lower()
-                is_remix = any(
-                    re.search(r"\b" + re.escape(rw) + r"\b", title_lower)
-                    for rw in ["remix", "lofi", "lo-fi", "slowed", "reverb", "mashup", "acoustic", "cover", "dj"]
-                )
-                if is_remix and not user_wants_remix:
-                    continue
+                    # Hard duration sanity bounds
+                    if dur_sec > 0 and (dur_sec < 45 or dur_sec > 750):
+                        continue
 
-                # Pick highest resolution thumbnail
-                thumb_url = f"https://img.youtube.com/vi/{v_id}/hqdefault.jpg"
-                thumbs = s.get("thumbnails", [])
-                if thumbs:
-                    thumb_url = thumbs[-1].get("url") or thumb_url
+                    # Reject remixes / covers / slowed / reverb / karaoke unless requested
+                    combined_meta = f"{title} {artist_str} {album_str}"
+                    if has_unwanted_variant(combined_meta, query) and not user_wants_remix:
+                        continue
 
-                candidates.append({
-                    "id": v_id,
-                    "title": title,
-                    "artist": artist_str,
-                    "album": album_str,
-                    "duration_str": dur_str,
-                    "duration_sec": int(dur_sec),
-                    "thumbnail": thumb_url,
-                    "url": f"https://music.youtube.com/watch?v={v_id}",
-                })
+                    meta_words = set(re.findall(r"\w+", f"{title} {artist_str}".lower()))
+                    matched = q_words.intersection(meta_words)
+                    overlap = len(matched) / max(1, len(q_words))
+
+                    # Enforce query relevance so unrelated songs are never returned
+                    if len(q_words) >= 2 and overlap < 0.5:
+                        continue
+                    if len(q_words) == 1 and overlap < 1.0:
+                        continue
+
+                    score = overlap * 100.0
+                    clean_t = clean_search_query(title).lower()
+                    if clean_t == q_clean or (len(q_clean) >= 3 and clean_t.startswith(q_clean)):
+                        score += 35.0
+                    result_type = (s.get("resultType") or "").lower()
+                    if result_type == "song":
+                        score += 40.0
+                    if 90 <= dur_sec <= 420:
+                        score += 10.0
+                    score += max(0.0, 12.0 - rank) * 1.5
+
+                    thumb_url = f"https://img.youtube.com/vi/{v_id}/hqdefault.jpg"
+                    thumbs = s.get("thumbnails", [])
+                    if thumbs:
+                        thumb_url = thumbs[-1].get("url") or thumb_url
+
+                    scored.append((score, {
+                        "id": v_id,
+                        "title": title,
+                        "artist": artist_str,
+                        "album": album_str or "",
+                        "duration_str": dur_str,
+                        "duration_sec": dur_sec,
+                        "thumbnail": thumb_url,
+                        "url": f"https://music.youtube.com/watch?v={v_id}",
+                    }))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                return scored
+
+            candidates = _score_ytm_results(yt.search(query, filter="songs"))
+            if not candidates:
+                candidates = _score_ytm_results(yt.search(query))
 
             if candidates:
-                best = candidates[0]
+                best_score, best = candidates[0]
                 logger.info(
-                    f"YTMusic resolved '{query}' -> '{best['title']}' by {best['artist']} ({best['album']}) [{best['id']}]"
+                    f"YTMusic resolved '{query}' -> '{best['title']}' by {best['artist']} "
+                    f"({best['album']}) [Score: {best_score:.1f}, {best['id']}]"
                 )
                 return Track(
                     id=best["id"],
@@ -457,22 +506,18 @@ def clean_search_query(title: str) -> str:
     return s or title
 
 
-def rank_soundcloud_candidates(entries: list, search_term: str, target_dur: int = 0) -> list:
-    """Filter and rank SoundCloud search candidates by word overlap, duration match, and natural relevance."""
-    stop_words = {"the", "a", "an", "of", "in", "and", "or", "ft", "feat", "to", "is", "song", "video"}
+def rank_soundcloud_candidates(entries: list, search_term: str, target_dur: int = 0, artist: str = "") -> list:
+    """Filter and rank SoundCloud search candidates, strictly rejecting remixes/covers/DJ uploads unless requested."""
     raw_q_words = re.findall(r"\w+", search_term.lower())
-    q_words = [w for w in raw_q_words if w not in stop_words] or raw_q_words
+    q_words = [w for w in raw_q_words if w not in STOP_WORDS] or raw_q_words
     q_set = set(q_words)
 
-    # Detect if user specifically asked for a remix, mashup, lofi, or cover
-    user_wants_remix = any(
-        re.search(r"\b" + re.escape(w) + r"\b", search_term.lower())
-        for w in ["remix", "mashup", "lofi", "slowed", "reverb", "mix", "cover", "acoustic", "version", "dj"]
-    )
-    remix_indicators = [
-        "remix", "mashup", "lofi", "lo-fi", "slowed", "reverb", "mix", "cover",
-        "dj", "re-mix", "acoustic", "version", "tribute", "edit", "flip", "bollytech"
-    ]
+    artist_tokens = {
+        w for w in re.findall(r"\w+", (artist or "").lower())
+        if len(w) >= 3 and w not in STOP_WORDS
+    }
+
+    user_wants_remix = user_requested_variant(search_term)
 
     valid = []
     fallback = []
@@ -480,6 +525,7 @@ def rank_soundcloud_candidates(entries: list, search_term: str, target_dur: int 
         if not e:
             continue
         title = e.get("title") or ""
+        uploader = e.get("uploader") or e.get("channel") or ""
         dur = e.get("duration") or 0
         formats = e.get("formats") or []
 
@@ -488,33 +534,30 @@ def rank_soundcloud_candidates(entries: list, search_term: str, target_dur: int 
             continue
         if formats and all("preview" in str(f.get("format_id", "")).lower() for f in formats):
             continue
-        # Filter out multi-hour loops or full movie jukeboxes if the target is a normal track
+        # Filter out loops / long mixes
         if target_dur > 0 and target_dur < 450 and dur > 900:
             continue
+        if not user_wants_remix and target_dur > 0 and dur > 0 and abs(dur - target_dur) > 45:
+            continue
 
-        is_unwanted_remix = (not user_wants_remix) and any(
-            re.search(r"\b" + re.escape(w) + r"\b", title.lower())
-            for w in remix_indicators
+        is_unwanted = (not user_wants_remix) and (
+            has_unwanted_variant(title, search_term) or has_unwanted_variant(uploader, search_term)
         )
 
-        c_words = set(re.findall(r"\w+", title.lower()))
-        matched = q_set.intersection(c_words)
+        meta_words = set(re.findall(r"\w+", f"{title} {uploader}".lower()))
+        matched = q_set.intersection(meta_words)
         overlap = len(matched) / max(1, len(q_set))
 
-        # Discard if missing majority of query words
-        if len(q_set) > 1 and overlap < 0.5:
+        if len(q_set) > 1 and overlap < 0.6:
             continue
         if len(q_set) == 1 and overlap < 1.0:
             continue
 
+        artist_hit = 0 if (not artist_tokens or artist_tokens.intersection(meta_words)) else 1
         dur_diff = abs(dur - target_dur) if target_dur > 0 else 0
-        # Score priority:
-        # 1. Higher word overlap (-overlap)
-        # 2. Duration close to YouTube video duration (dur_diff > 45, dur_diff)
-        # 3. Natural SoundCloud search rank (preserves engine relevance)
-        score = (-round(overlap, 2), dur_diff > 45, dur_diff, rank)
-        
-        if not is_unwanted_remix:
+        score = (artist_hit, -round(overlap, 2), dur_diff > 30, dur_diff, rank)
+
+        if not is_unwanted:
             valid.append((score, e))
         else:
             fallback.append((score, e))
@@ -522,79 +565,152 @@ def rank_soundcloud_candidates(entries: list, search_term: str, target_dur: int 
     if valid:
         valid.sort(key=lambda x: x[0])
         return [x[1] for x in valid]
-    # Under Strict Anti-Remix policy, only return fallback if user explicitly wanted a remix/mashup
     if fallback and user_wants_remix:
         fallback.sort(key=lambda x: x[0])
         return [x[1] for x in fallback]
     return []
 
 
-def search_jiosaavn_sync(title: str, artist: str = "", query: str = "") -> str | None:
-    """Search JioSaavn for official licensed studio tracks with artist and title precision."""
+def search_jiosaavn_sync(title: str, artist: str = "", query: str = "", target_duration: int = 0) -> str | None:
+    """Search JioSaavn for official licensed studio tracks with strict title, artist, and anti-remix scoring."""
     try:
-        clean_title = re.sub(r"\(.*?\)|\[.*?\]", "", title).strip()
+        clean_title = clean_search_query(title)
         primary_artist = artist.split(",")[0].strip() if artist else ""
 
-        # Try search queries: 1) clean_title + primary_artist, 2) clean_title, 3) raw query
         queries_to_try = []
-        if primary_artist:
+        if primary_artist and primary_artist.lower() not in clean_title.lower():
             queries_to_try.append(f"{clean_title} {primary_artist}")
-        queries_to_try.append(clean_title)
-        if query and query != clean_title and query != title:
+        if clean_title:
+            queries_to_try.append(clean_title)
+        if query and query not in queries_to_try:
             queries_to_try.append(query)
 
-        user_wants_remix = any(
-            rw in (query or title).lower()
-            for rw in ["remix", "lofi", "slowed", "reverb", "cover"]
-        )
-        clean_title_words = set(re.findall(r"\w+", clean_title.lower())) - STOP_WORDS
-        if not clean_title_words:
-            clean_title_words = set(re.findall(r"\w+", clean_title.lower()))
+        variant_ctx = query or title
+        user_wants_remix = user_requested_variant(variant_ctx)
+
+        title_words = set(re.findall(r"\w+", clean_title.lower())) - STOP_WORDS
+        if not title_words:
+            title_words = set(re.findall(r"\w+", clean_title.lower()))
+
+        artist_tokens = {
+            w for w in re.findall(r"\w+", (artist or "").lower())
+            if len(w) >= 3 and w not in STOP_WORDS
+        }
+
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
         for sq in queries_to_try:
+            encoded_query = urllib.parse.quote_plus(sq)
+            best_song_url = None
+            best_score = -999.0
+
+            # 1. Primary: search.getResults gives full artist, album, duration, and play_count metadata
             try:
-                encoded_query = urllib.parse.quote_plus(sq)
-                url = f"https://www.jiosaavn.com/api.php?__call=autocomplete.get&_format=json&_marker=0&cc=in&includeMetaTags=1&query={encoded_query}"
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+                search_url = (
+                    f"https://www.jiosaavn.com/api.php?__call=search.getResults"
+                    f"&_format=json&_marker=0&cc=in&includeMetaTags=1&n=8&q={encoded_query}"
                 )
+                req = urllib.request.Request(search_url, headers=headers)
                 with urllib.request.urlopen(req, timeout=5) as res:
                     data = json.loads(res.read().decode("utf-8", errors="ignore"))
-                    songs = data.get("songs", {}).get("data", [])
-                    if not songs:
+                for item in (data.get("results") or []):
+                    song_url = item.get("perma_url") or item.get("url")
+                    if not song_url or "jiosaavn.com/song/" not in song_url:
+                        continue
+                    s_title = html.unescape(item.get("song") or item.get("title") or "").strip()
+                    s_artists = html.unescape(
+                        ", ".join(filter(None, [item.get("primary_artists"), item.get("singers")]))
+                    ).strip()
+                    s_album = html.unescape(item.get("album") or "").strip()
+                    raw_dur = str(item.get("duration") or "")
+                    s_dur = int(raw_dur) if raw_dur.isdigit() else 0
+                    raw_plays = str(item.get("play_count") or "")
+                    play_count = int(raw_plays) if raw_plays.isdigit() else 0
+
+                    if s_dur > 0 and (s_dur < 45 or s_dur > 750):
                         continue
 
-                    best_song_url = None
-                    best_ctr = -1
-                    for song in songs:
-                        song_url = song.get("url")
-                        if not song_url or "jiosaavn.com/song/" not in song_url:
+                    if not user_wants_remix and has_unwanted_variant(f"{s_title} {s_artists} {s_album}", variant_ctx):
+                        continue
+
+                    s_title_clean = clean_search_query(s_title).lower()
+                    s_title_words = set(re.findall(r"\w+", s_title_clean))
+                    t_overlap = len(title_words.intersection(s_title_words)) / max(1, len(title_words))
+                    if len(title_words) >= 2 and t_overlap < 0.5:
+                        continue
+                    if len(title_words) == 1 and t_overlap < 1.0:
+                        continue
+
+                    artist_score = 0.0
+                    if artist_tokens:
+                        sa_words = set(re.findall(r"\w+", f"{s_artists} {s_title}".lower()))
+                        if artist_tokens.intersection(sa_words):
+                            artist_score = 60.0
+                        else:
+                            # Reject third-party covers / wrong-artist versions
                             continue
-                        s_title = (song.get("title") or "").lower()
-                        ctr = song.get("ctr") or 0
 
-                        # Strict remix avoidance unless requested
-                        has_remix = any(
-                            re.search(r"\b" + re.escape(rw) + r"\b", s_title)
-                            for rw in ["remix", "lofi", "slowed", "reverb"]
-                        )
-                        if has_remix and not user_wants_remix:
+                    dur_penalty = 0.0
+                    if target_duration > 0 and s_dur > 0 and abs(s_dur - target_duration) > 90:
+                        dur_penalty = -40.0
+
+                    score = t_overlap * 100.0 + artist_score + math.log10(max(1, play_count)) * 10.0 + dur_penalty
+                    if s_title_clean == clean_title.lower():
+                        score += 25.0
+                    if user_wants_remix:
+                        for uw in USER_VARIANT_WORDS:
+                            if re.search(r"\b" + re.escape(uw) + r"\b", variant_ctx.lower()) and re.search(r"\b" + re.escape(uw) + r"\b", f"{s_title} {s_album}".lower()):
+                                score += 90.0
+                                break
+
+                    if score > best_score:
+                        best_score = score
+                        best_song_url = song_url
+
+                if best_song_url and best_score >= 50.0:
+                    return best_song_url
+            except Exception as saavn_search_err:
+                logger.warning(f"JioSaavn search.getResults error for '{sq}': {saavn_search_err}")
+
+            # 2. Secondary: autocomplete.get (strictly validated; never return unvalidated top hit)
+            try:
+                ac_url = (
+                    f"https://www.jiosaavn.com/api.php?__call=autocomplete.get"
+                    f"&_format=json&_marker=0&cc=in&includeMetaTags=1&query={encoded_query}"
+                )
+                req = urllib.request.Request(ac_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as res:
+                    data = json.loads(res.read().decode("utf-8", errors="ignore"))
+                songs = data.get("songs", {}).get("data", [])
+                best_ctr = -1
+                for song in songs:
+                    song_url = song.get("url")
+                    if not song_url or "jiosaavn.com/song/" not in song_url:
+                        continue
+                    s_title = html.unescape(song.get("title") or "").strip()
+                    s_more = song.get("more_info") or {}
+                    s_singers = html.unescape(
+                        (s_more.get("singers") or "") + " " + (s_more.get("primary_artists") or "")
+                        if isinstance(s_more, dict) else ""
+                    ).strip()
+                    if not user_wants_remix and has_unwanted_variant(f"{s_title} {s_singers}", variant_ctx):
+                        continue
+                    if artist_tokens:
+                        sa_words = set(re.findall(r"\w+", f"{s_singers} {s_title}".lower()))
+                        if not artist_tokens.intersection(sa_words):
                             continue
-
-                        s_words = set(re.findall(r"\w+", s_title))
-                        overlap = len(clean_title_words.intersection(s_words))
-                        if overlap > 0 and ctr > best_ctr:
-                            best_ctr = ctr
-                            best_song_url = song_url
-
-                    if best_song_url:
-                        return best_song_url
-                    for song in songs:
-                        s_url = song.get("url")
-                        if s_url and "jiosaavn.com/song/" in s_url:
-                            return s_url
-            except Exception:
+                    s_words = set(re.findall(r"\w+", clean_search_query(s_title).lower()))
+                    t_overlap = len(title_words.intersection(s_words)) / max(1, len(title_words))
+                    if (len(title_words) >= 2 and t_overlap < 0.5) or (len(title_words) == 1 and t_overlap < 1.0):
+                        continue
+                    ctr = song.get("ctr") or 0
+                    if ctr > best_ctr:
+                        best_ctr = ctr
+                        best_song_url = song_url
+                if best_song_url:
+                    return best_song_url
+            except Exception as saavn_ac_err:
+                logger.warning(f"JioSaavn autocomplete error for '{sq}': {saavn_ac_err}")
                 continue
 
     except Exception as e:
@@ -639,7 +755,7 @@ def resolve_audio_stream_source_sync(track: Track) -> str | None:
     # 2. Tier 1: JioSaavn Official Licensed Studio Audio Stream URL
     # Highly resilient, 320kbps CD/studio quality, never blocked by datacenter IPs on Render
     try:
-        saavn_url = search_jiosaavn_sync(track.title, track.artist, track.query)
+        saavn_url = search_jiosaavn_sync(track.title, track.artist, track.query, track.duration_sec)
         if saavn_url:
             with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "socket_timeout": 5}) as ydl:
                 info = ydl.extract_info(saavn_url, download=False)
@@ -672,18 +788,21 @@ def resolve_audio_stream_source_sync(track: Track) -> str | None:
     except Exception as yt_err:
         logger.debug(f"YouTube stream extraction failed for '{track.title}': {yt_err}")
 
-    # 4. Tier 3: SoundCloud Fallback Stream URL
+    # 4. Tier 3: SoundCloud Fallback Stream URL (strictly anti-remix filtered)
     try:
         search_term = f"{clean_search_query(track.title)} {track.artist}".strip() or track.title
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "socket_timeout": 5}) as ydl:
-            info = ydl.extract_info(f"scsearch3:{search_term}", download=False)
-            entries = info.get("entries") or []
-            if entries and entries[0]:
-                target_url = entries[0].get("webpage_url") or entries[0].get("url")
+            info = ydl.extract_info(f"scsearch8:{search_term}", download=False)
+            raw_entries = info.get("entries") or []
+            ranked = rank_soundcloud_candidates(raw_entries, search_term, track.duration_sec, track.artist)
+            for candidate in ranked:
+                target_url = candidate.get("webpage_url") or candidate.get("url")
+                if not target_url:
+                    continue
                 sub_info = ydl.extract_info(target_url, download=False)
                 stream_url = sub_info.get("url")
                 if stream_url:
-                    logger.info(f"Resolved SoundCloud fallback stream URL for '{track.title}'")
+                    logger.info(f"Resolved SoundCloud fallback stream URL for '{track.title}' ({candidate.get('title')})")
                     return stream_url
     except Exception as sc_err:
         logger.debug(f"SoundCloud fallback stream extraction failed for '{track.title}': {sc_err}")
@@ -708,13 +827,20 @@ def download_track_audio_sync(
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     is_url = bool(re.search(r"https?://|(?:v=|\/|youtu\.be\/)[0-9A-Za-z_-]{11}", query))
-    search_term = query.strip() if (query and not is_url) else clean_search_query(title)
+    clean_title = clean_search_query(title)
+    primary_artist = artist.split(",")[0].strip() if artist else ""
+    if is_url:
+        search_term = clean_title
+    elif clean_title and primary_artist and primary_artist.lower() not in clean_title.lower():
+        search_term = f"{clean_title} {primary_artist}".strip()
+    else:
+        search_term = clean_title or query.strip()
 
-    # Strategy: If not a direct YouTube link, try JioSaavn FIRST (fastest, unblocked in datacenters, official studio audio)
+    # Strategy: If not a direct YouTube link, try JioSaavn FIRST (fastest, unblocked, official studio audio)
     if not is_url:
-        saavn_url = search_jiosaavn_sync(title, artist, query)
+        saavn_url = search_jiosaavn_sync(title, artist, query, target_duration)
         if not saavn_url and query:
-            saavn_url = search_jiosaavn_sync(query, artist, query)
+            saavn_url = search_jiosaavn_sync(query, artist, query, target_duration)
 
         if saavn_url:
             logger.info(f"Attempting official JioSaavn download for '{title}' ({saavn_url})...")
@@ -742,40 +868,41 @@ def download_track_audio_sync(
             except Exception as saavn_err:
                 logger.warning(f"JioSaavn download failed for '{title}': {saavn_err}")
 
-    # Fallback / Direct YouTube Link: Try YouTube
-    try:
-        ydl_opts_yt = {
-            "format": "18/140/251/bestaudio/best",
-            "outtmpl": os.path.join(cache_dir, f"{video_id}.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-            "retries": 1,
-            "extractor_retries": 1,
-            "socket_timeout": 6,
-            "ffmpeg_location": ffmpeg_exe,
-            "js_runtimes": {"node": {}},
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["tv_samsung", "visionos", "android", "web"]
-                }
-            },
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "128",
-            }],
-        }
-        with yt_dlp.YoutubeDL(ydl_opts_yt) as ydl:
-            ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
-            if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
-                logger.info(f"Downloaded audio from YouTube for '{title}' ({video_id})")
-                return out_file
-    except Exception as e:
-        logger.warning(f"YouTube download failed for '{title}': {e}")
+    # Fallback / Direct YouTube Link: Try YouTube (only when video_id is a valid 11-char YT ID)
+    if re.fullmatch(r"[0-9A-Za-z_-]{11}", video_id or ""):
+        try:
+            ydl_opts_yt = {
+                "format": "18/140/251/bestaudio/best",
+                "outtmpl": os.path.join(cache_dir, f"{video_id}.%(ext)s"),
+                "quiet": True,
+                "no_warnings": True,
+                "retries": 1,
+                "extractor_retries": 1,
+                "socket_timeout": 6,
+                "ffmpeg_location": ffmpeg_exe,
+                "js_runtimes": {"node": {}},
+                "extractor_args": {
+                    "youtube": {
+                        "player_client": ["android_vr", "tv_simply", "ios", "android", "web"]
+                    }
+                },
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "128",
+                }],
+            }
+            with yt_dlp.YoutubeDL(ydl_opts_yt) as ydl:
+                ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
+                if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
+                    logger.info(f"Downloaded audio from YouTube for '{title}' ({video_id})")
+                    return out_file
+        except Exception as e:
+            logger.warning(f"YouTube download failed for '{title}': {e}")
 
     # If it was a direct URL and YouTube failed, now try JioSaavn fallback
     if is_url:
-        saavn_url = search_jiosaavn_sync(title, artist, query)
+        saavn_url = search_jiosaavn_sync(title, artist, query, target_duration)
         if saavn_url:
             logger.info(f"Attempting JioSaavn download fallback for '{title}'...")
             try:
@@ -822,7 +949,7 @@ def download_track_audio_sync(
         with yt_dlp.YoutubeDL(ydl_opts_sc) as ydl:
             info = ydl.extract_info(f"scsearch8:{search_term}", download=False)
             raw_entries = info.get("entries") or []
-            candidates = rank_soundcloud_candidates(raw_entries, search_term, target_duration)
+            candidates = rank_soundcloud_candidates(raw_entries, search_term, target_duration, artist)
             for e in candidates:
                 target_url = e.get("webpage_url") or e.get("url")
                 if not target_url:
