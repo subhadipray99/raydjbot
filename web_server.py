@@ -695,6 +695,7 @@ async def handle_player_page(request: web.Request) -> web.Response:
 
 _play_query_locks: dict[str, asyncio.Lock] = {}
 _play_query_cache: dict[str, tuple[str, str, int]] = {}
+_play_query_tasks: dict[str, asyncio.Task] = {}
 _cache_v2_checked = False
 
 
@@ -786,6 +787,57 @@ async def _resolve_query_audio(q: str, requester: str) -> tuple[str, str, int] |
         if res:
             _play_query_cache[norm_key] = res
         return res
+
+
+async def handle_audio_prepare(request: web.Request) -> web.Response:
+    """Trigger background track resolution/download without blocking long HTTP requests, returning ready state + duration."""
+    q = (request.query.get("q") or "").strip()
+    requester = (request.query.get("req") or "Guest").strip() or "Guest"
+    if not q:
+        return web.json_response({"ok": False, "error": "Missing ?q= query parameter"}, status=400)
+
+    _ensure_og_cache_v2()
+    norm_key = q.lower()
+
+    cached = _play_query_cache.get(norm_key)
+    if cached and cached[0] and os.path.exists(cached[0]) and os.path.getsize(cached[0]) > 10000:
+        _, title, duration_sec = cached
+        return web.json_response(
+            {"ok": True, "ready": True, "query": q, "title": title, "duration": int(duration_sec)},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    task = _play_query_tasks.get(norm_key)
+    if task is None or task.done():
+        task = asyncio.create_task(_resolve_query_audio(q, requester))
+        _play_query_tasks[norm_key] = task
+
+    try:
+        res = await asyncio.wait_for(asyncio.shield(task), timeout=2.5)
+    except asyncio.TimeoutError:
+        return web.json_response(
+            {"ok": True, "ready": False, "query": q, "status": "downloading"},
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+    except Exception as e:
+        return web.json_response(
+            {"ok": False, "ready": False, "error": str(e)},
+            status=500,
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    if not res:
+        return web.json_response(
+            {"ok": False, "ready": False, "error": f"Could not resolve song: {q}"},
+            status=404,
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    _, title, duration_sec = res
+    return web.json_response(
+        {"ok": True, "ready": True, "query": q, "title": title, "duration": int(duration_sec)},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
 
 
 async def handle_audio_info(request: web.Request) -> web.Response:
@@ -6252,6 +6304,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/casino", handle_casino_api)
     app.router.add_get("/api/bot-wardrobe", handle_bot_wardrobe_api)
     app.router.add_post("/api/bot-outfit", handle_bot_outfit_post)
+    app.router.add_get("/audio/prepare", handle_audio_prepare)
     app.router.add_get("/audio/info", handle_audio_info)
     app.router.add_get("/audio/play.mp3", handle_audio_play_query)
     app.router.add_get("/audio/play", handle_audio_play_query)
