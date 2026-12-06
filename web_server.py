@@ -815,7 +815,7 @@ async def handle_audio_prepare(request: web.Request) -> web.Response:
         _play_query_tasks[norm_key] = task
 
     try:
-        res = await asyncio.wait_for(asyncio.shield(task), timeout=2.5)
+        res = await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
     except asyncio.TimeoutError:
         meta = _play_query_meta.get(norm_key)
         payload = {"ok": True, "ready": False, "query": q, "status": "downloading"}
