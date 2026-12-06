@@ -695,6 +695,7 @@ async def handle_player_page(request: web.Request) -> web.Response:
 
 _play_query_locks: dict[str, asyncio.Lock] = {}
 _play_query_cache: dict[str, tuple[str, str, int]] = {}
+_play_query_meta: dict[str, tuple[str, int]] = {}
 _play_query_tasks: dict[str, asyncio.Task] = {}
 _cache_v2_checked = False
 
@@ -770,6 +771,7 @@ async def _resolve_query_audio(q: str, requester: str) -> tuple[str, str, int] |
         def _fetch_sync():
             track = search_track_sync(q, requester=requester)
             if track:
+                _play_query_meta[norm_key] = (track.title, int(track.duration_sec or 200))
                 path = download_track_audio_sync(
                     track.title, track.id, track.query or q, track.duration_sec, track.artist
                 )
@@ -815,8 +817,13 @@ async def handle_audio_prepare(request: web.Request) -> web.Response:
     try:
         res = await asyncio.wait_for(asyncio.shield(task), timeout=2.5)
     except asyncio.TimeoutError:
+        meta = _play_query_meta.get(norm_key)
+        payload = {"ok": True, "ready": False, "query": q, "status": "downloading"}
+        if meta:
+            payload["title"] = meta[0]
+            payload["duration"] = int(meta[1])
         return web.json_response(
-            {"ok": True, "ready": False, "query": q, "status": "downloading"},
+            payload,
             headers={"Access-Control-Allow-Origin": "*"},
         )
     except Exception as e:
