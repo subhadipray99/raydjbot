@@ -723,17 +723,36 @@ def _ensure_og_cache_v2():
         logger.warning(f"[WebServer] Could not verify cache v2 marker: {e}")
 
 
-async def handle_audio_play_query(request: web.Request) -> web.StreamResponse:
-    """Resolve a song query via canonical OG track search/download and serve the cached MP3 for Highrise PlayMusicURL."""
+def _probe_mp3_duration_sec(mp3_path: str, fallback_sec: int = 210) -> int:
+    """Read actual audio file duration in seconds via ffmpeg metadata inspection."""
+    try:
+        import subprocess
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", mp3_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if m:
+            h, mn, sec = int(m.group(1)), int(m.group(2)), float(m.group(3))
+            total = int(round(h * 3600 + mn * 60 + sec))
+            if 10 <= total <= 1200:
+                return total
+    except Exception as e:
+        logger.debug(f"[WebServer] Duration probe failed for {mp3_path}: {e}")
+    return max(15, int(fallback_sec or 210))
+
+
+async def _resolve_query_audio(q: str, requester: str) -> tuple[str, str, int] | None:
+    """Resolve, download/cache MP3, and return (mp3_path, title, exact_duration_sec)."""
     import hashlib
     from music import search_track_sync, download_track_audio_sync
 
     _ensure_og_cache_v2()
-
-    q = (request.query.get("q") or "").strip()
-    requester = (request.query.get("req") or "Guest").strip() or "Guest"
-    if not q:
-        return web.Response(status=400, text="Missing ?q= query parameter")
 
     norm_key = q.lower()
     lock = _play_query_locks.get(norm_key)
@@ -744,31 +763,71 @@ async def handle_audio_play_query(request: web.Request) -> web.StreamResponse:
     async with lock:
         cached = _play_query_cache.get(norm_key)
         mp3_path = cached[0] if cached else None
-        if not mp3_path or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) <= 10000:
-            def _fetch_sync():
-                track = search_track_sync(q, requester=requester)
-                if track:
-                    path = download_track_audio_sync(
-                        track.title, track.id, track.query or q, track.duration_sec, track.artist
-                    )
-                    if path and os.path.exists(path) and os.path.getsize(path) > 10000:
-                        return path, track.title, int(track.duration_sec or 210)
-                fallback_id = "q_" + hashlib.md5(norm_key.encode("utf-8")).hexdigest()[:12]
-                path = download_track_audio_sync(q, fallback_id, q, 0, "")
+        if cached and mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+            return cached
+
+        def _fetch_sync():
+            track = search_track_sync(q, requester=requester)
+            if track:
+                path = download_track_audio_sync(
+                    track.title, track.id, track.query or q, track.duration_sec, track.artist
+                )
                 if path and os.path.exists(path) and os.path.getsize(path) > 10000:
-                    return path, q, 210
-                return None
+                    exact_dur = _probe_mp3_duration_sec(path, int(track.duration_sec or 210))
+                    return path, track.title, exact_dur
+            fallback_id = "q_" + hashlib.md5(norm_key.encode("utf-8")).hexdigest()[:12]
+            path = download_track_audio_sync(q, fallback_id, q, 0, "")
+            if path and os.path.exists(path) and os.path.getsize(path) > 10000:
+                exact_dur = _probe_mp3_duration_sec(path, 210)
+                return path, q, exact_dur
+            return None
 
-            res = await asyncio.to_thread(_fetch_sync)
-            if not res:
-                return web.Response(status=404, text=f"Could not resolve song: {q}")
+        res = await asyncio.to_thread(_fetch_sync)
+        if res:
             _play_query_cache[norm_key] = res
-            mp3_path = res[0]
+        return res
 
+
+async def handle_audio_info(request: web.Request) -> web.Response:
+    """Pre-warm cache if needed and return exact MP3 duration + title for client/server sync."""
+    q = (request.query.get("q") or "").strip()
+    requester = (request.query.get("req") or "Guest").strip() or "Guest"
+    if not q:
+        return web.json_response({"ok": False, "error": "Missing ?q= query parameter"}, status=400)
+
+    res = await _resolve_query_audio(q, requester)
+    if not res:
+        return web.json_response({"ok": False, "error": f"Could not resolve song: {q}"}, status=404)
+
+    _, title, duration_sec = res
+    return web.json_response(
+        {
+            "ok": True,
+            "query": q,
+            "title": title,
+            "duration": int(duration_sec),
+        },
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def handle_audio_play_query(request: web.Request) -> web.StreamResponse:
+    """Resolve a song query via canonical OG track search/download and serve the cached MP3 for Highrise PlayMusicURL."""
+    q = (request.query.get("q") or "").strip()
+    requester = (request.query.get("req") or "Guest").strip() or "Guest"
+    if not q:
+        return web.Response(status=400, text="Missing ?q= query parameter")
+
+    res = await _resolve_query_audio(q, requester)
+    if not res:
+        return web.Response(status=404, text=f"Could not resolve song: {q}")
+
+    mp3_path, _, duration_sec = res
     return web.FileResponse(
         mp3_path,
         headers={
             "Content-Type": "audio/mpeg",
+            "X-Track-Duration": str(int(duration_sec)),
             "Access-Control-Allow-Origin": "*",
             "Cache-Control": "public, max-age=3600",
         },
@@ -6193,6 +6252,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/casino", handle_casino_api)
     app.router.add_get("/api/bot-wardrobe", handle_bot_wardrobe_api)
     app.router.add_post("/api/bot-outfit", handle_bot_outfit_post)
+    app.router.add_get("/audio/info", handle_audio_info)
     app.router.add_get("/audio/play.mp3", handle_audio_play_query)
     app.router.add_get("/audio/play", handle_audio_play_query)
     app.router.add_get("/audio/current.mp3", handle_audio_current)
