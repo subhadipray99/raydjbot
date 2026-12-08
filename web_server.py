@@ -696,8 +696,20 @@ async def handle_player_page(request: web.Request) -> web.Response:
 _play_query_locks: dict[str, asyncio.Lock] = {}
 _play_query_cache: dict[str, tuple[str, str, int]] = {}
 _play_query_meta: dict[str, tuple[str, int]] = {}
+_play_query_orig: dict[str, str] = {}
 _play_query_tasks: dict[str, asyncio.Task] = {}
 _cache_v2_checked = False
+
+STARTER_CATALOG_WARM_QUERIES: list[str] = [
+    "Saiyaara Faheem Abdullah",
+    "Gehra Hua Arijit Singh",
+    "Kesariya Arijit Singh",
+    "Chaleya Arijit Singh Shilpa Rao",
+    "Blinding Lights The Weeknd",
+    "Starboy The Weeknd",
+    "Levitating Dua Lipa",
+    "Perfect Ed Sheeran",
+]
 
 
 def _ensure_og_cache_v2():
@@ -757,6 +769,7 @@ async def _resolve_query_audio(q: str, requester: str) -> tuple[str, str, int] |
     _ensure_og_cache_v2()
 
     norm_key = q.lower()
+    _play_query_orig.setdefault(norm_key, q)
     lock = _play_query_locks.get(norm_key)
     if lock is None:
         lock = asyncio.Lock()
@@ -800,6 +813,7 @@ async def handle_audio_prepare(request: web.Request) -> web.Response:
 
     _ensure_og_cache_v2()
     norm_key = q.lower()
+    _play_query_orig.setdefault(norm_key, q)
 
     cached = _play_query_cache.get(norm_key)
     if cached and cached[0] and os.path.exists(cached[0]) and os.path.getsize(cached[0]) > 10000:
@@ -845,6 +859,35 @@ async def handle_audio_prepare(request: web.Request) -> web.Response:
         {"ok": True, "ready": True, "query": q, "title": title, "duration": int(duration_sec)},
         headers={"Access-Control-Allow-Origin": "*"},
     )
+
+
+async def handle_audio_ready_catalog(request: web.Request) -> web.Response:
+    """Return currently cached & ready starter/catalog tracks so Unity rooms can begin with 0s download wait."""
+    _ensure_og_cache_v2()
+    ready_tracks = []
+    for norm_key, cached in list(_play_query_cache.items()):
+        mp3_path, title, duration_sec = cached
+        if mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+            ready_tracks.append({
+                "query": _play_query_orig.get(norm_key, norm_key),
+                "title": title,
+                "duration": int(duration_sec),
+            })
+    return web.json_response(
+        {"ok": True, "count": len(ready_tracks), "tracks": ready_tracks},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def _prewarm_starter_catalog_loop():
+    """Pre-warm top starter catalog tracks in background right after Render boots."""
+    await asyncio.sleep(2.0)
+    for q in STARTER_CATALOG_WARM_QUERIES:
+        try:
+            await _resolve_query_audio(q, "AutoDJ")
+        except Exception as e:
+            logger.debug(f"[WebServer] Starter prewarm failed for '{q}': {e}")
+        await asyncio.sleep(1.5)
 
 
 async def handle_audio_info(request: web.Request) -> web.Response:
@@ -6312,6 +6355,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/bot-wardrobe", handle_bot_wardrobe_api)
     app.router.add_post("/api/bot-outfit", handle_bot_outfit_post)
     app.router.add_get("/audio/prepare", handle_audio_prepare)
+    app.router.add_get("/audio/ready-catalog", handle_audio_ready_catalog)
     app.router.add_get("/audio/info", handle_audio_info)
     app.router.add_get("/audio/play.mp3", handle_audio_play_query)
     app.router.add_get("/audio/play", handle_audio_play_query)
@@ -6330,6 +6374,7 @@ async def start_web_server(port: int) -> web.AppRunner:
     broadcaster.start()
     asyncio.create_task(run_self_pinger_loop())
     asyncio.create_task(run_mesh_keepalive_loop())
+    asyncio.create_task(_prewarm_starter_catalog_loop())
     app = create_app()
     runner = web.AppRunner(app)
     await runner.setup()
