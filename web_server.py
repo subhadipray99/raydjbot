@@ -700,6 +700,8 @@ _play_query_meta: dict[str, tuple[str, int]] = {}
 _play_query_orig: dict[str, str] = {}
 _play_query_tasks: dict[str, asyncio.Task] = {}
 _search_results_cache: dict[str, tuple[float, list[dict]]] = {}
+_thumb_b64_cache: dict[str, str] = {}
+_thumb_locks: dict[str, asyncio.Lock] = {}
 _cache_v2_checked = False
 
 TRACK_ACCENT_PALETTE: list[str] = [
@@ -741,6 +743,7 @@ def _save_cache_index():
                     "album": extra.get("album", ""),
                     "query": _play_query_orig.get(k, extra.get("query", k)),
                     "accent": extra.get("accent", _pick_track_accent(title)),
+                    "thumbnail": extra.get("thumbnail", ""),
                 }
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -773,6 +776,7 @@ def _load_cache_index():
                     "album": entry.get("album", ""),
                     "query": entry.get("query", k),
                     "accent": entry.get("accent") or _pick_track_accent(title),
+                    "thumbnail": entry.get("thumbnail", ""),
                 }
     except Exception as e:
         logger.debug(f"[WebServer] Could not load cache_index.json: {e}")
@@ -943,6 +947,7 @@ async def _resolve_query_audio(
                         "album": track.album,
                         "query": track.query or q,
                         "accent": _pick_track_accent(track.id or track.title),
+                        "thumbnail": track.thumbnail or "",
                     }
 
             fallback_id = tid if (tid and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", tid)) else (
@@ -1033,6 +1038,7 @@ async def handle_audio_search(request: web.Request) -> web.Response:
             "duration_str": f"{m}:{s:02d}",
             "query": t.query or f"{t.title} {t.artist}".strip(),
             "accent": _pick_track_accent(t.id or t.title),
+            "thumbnail": t.thumbnail or "",
             "ready": hit is not None,
         })
 
@@ -1040,6 +1046,124 @@ async def handle_audio_search(request: web.Request) -> web.Response:
     return web.json_response(
         {"ok": True, "query": q, "results": cards},
         headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+
+async def _fetch_thumb_b64(thumb_url: str = "", q: str = "", track_id: str = "", size: int = 32) -> tuple[str, str] | None:
+    """Download album thumbnail and convert via ffmpeg to cropped square RGB24 base64."""
+    import base64
+    import hashlib
+    import subprocess
+    import imageio_ffmpeg
+    from music import search_track_candidates_sync
+
+    size = max(16, min(48, int(size or 32)))
+    key = _make_cache_key(q, track_id)
+    if not key and thumb_url:
+        key = "url:" + hashlib.md5(thumb_url.encode("utf-8")).hexdigest()[:12]
+    if not key:
+        return None
+
+    mem_key = f"{size}:{key}"
+    if mem_key in _thumb_b64_cache:
+        return key, _thumb_b64_cache[mem_key]
+
+    thumbs_dir = os.path.join("cache", "thumbs")
+    os.makedirs(thumbs_dir, exist_ok=True)
+    disk_file = os.path.join(thumbs_dir, f"{hashlib.md5(mem_key.encode('utf-8')).hexdigest()[:16]}.txt")
+    if os.path.isfile(disk_file):
+        try:
+            cached_b64 = open(disk_file, "r", encoding="utf-8").read().strip()
+            if len(cached_b64) == ((size * size * 3 + 2) // 3) * 4:
+                _thumb_b64_cache[mem_key] = cached_b64
+                return key, cached_b64
+        except Exception:
+            pass
+
+    lock = _thumb_locks.get(mem_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _thumb_locks[mem_key] = lock
+
+    async with lock:
+        if mem_key in _thumb_b64_cache:
+            return key, _thumb_b64_cache[mem_key]
+
+        def _convert_sync() -> str | None:
+            resolved_url = (thumb_url or "").strip()
+            if not resolved_url:
+                extra = _play_query_extra.get(key) or (_play_query_extra.get((q or "").strip().lower()) if q else None) or {}
+                resolved_url = (extra.get("thumbnail") or "").strip()
+            if not resolved_url and (q or track_id):
+                cands = search_track_candidates_sync(q or track_id, limit=1, requester="Thumb")
+                if cands and cands[0].thumbnail:
+                    resolved_url = cands[0].thumbnail
+            if not resolved_url and track_id and re.fullmatch(r"[A-Za-z0-9_-]{11}", track_id):
+                resolved_url = f"https://img.youtube.com/vi/{track_id}/hqdefault.jpg"
+            if not resolved_url:
+                return None
+
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+                    "-i", resolved_url,
+                    "-vf", f"crop='min(iw,ih)':'min(iw,ih)',scale={size}:{size}:flags=bilinear,vflip",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-"
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=6,
+            )
+            expected_bytes = size * size * 3
+            if proc.returncode != 0 or len(proc.stdout) != expected_bytes:
+                return None
+            return base64.b64encode(proc.stdout).decode("ascii")
+
+        try:
+            b64 = await asyncio.wait_for(asyncio.to_thread(_convert_sync), timeout=8.0)
+        except Exception as e:
+            logger.debug(f"[WebServer] Thumbnail convert failed for '{key}': {e}")
+            return None
+
+        if not b64:
+            return None
+
+        _thumb_b64_cache[mem_key] = b64
+        try:
+            with open(disk_file, "w", encoding="utf-8") as f:
+                f.write(b64)
+        except Exception:
+            pass
+        return key, b64
+
+
+async def handle_audio_thumb(request: web.Request) -> web.Response:
+    """Return a 32x32 cropped RGB24 base64 album cover photo for Unity Texture2D cards."""
+    thumb_url = (request.query.get("url") or "").strip()
+    q = (request.query.get("q") or "").strip()
+    track_id = (request.query.get("id") or "").strip()
+    try:
+        size = max(16, min(48, int(request.query.get("size") or 32)))
+    except ValueError:
+        size = 32
+
+    if not thumb_url and not q and not track_id:
+        return web.json_response({"ok": False, "error": "Missing thumbnail locator"}, status=400)
+
+    _ensure_og_cache_v2()
+    res = await _fetch_thumb_b64(thumb_url=thumb_url, q=q, track_id=track_id, size=size)
+    if not res:
+        return web.json_response(
+            {"ok": False, "error": "Thumbnail unavailable"},
+            status=404,
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    key, b64 = res
+    return web.json_response(
+        {"ok": True, "key": key, "id": track_id, "size": size, "b64": b64},
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=86400"},
     )
 
 
@@ -1159,11 +1283,12 @@ async def handle_audio_ready_catalog(request: web.Request) -> web.Response:
 
 
 async def _prewarm_starter_catalog_loop():
-    """Pre-warm top starter catalog tracks in background right after Render boots."""
+    """Pre-warm top starter catalog tracks and cover thumbnails in background right after Render boots."""
     await asyncio.sleep(2.0)
     for q in STARTER_CATALOG_WARM_QUERIES:
         try:
             await _resolve_query_audio(q, "AutoDJ")
+            await _fetch_thumb_b64(q=q, size=32)
         except Exception as e:
             logger.debug(f"[WebServer] Starter prewarm failed for '{q}': {e}")
         await asyncio.sleep(1.5)
@@ -6640,6 +6765,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/bot-wardrobe", handle_bot_wardrobe_api)
     app.router.add_post("/api/bot-outfit", handle_bot_outfit_post)
     app.router.add_get("/audio/search", handle_audio_search)
+    app.router.add_get("/audio/thumb", handle_audio_thumb)
     app.router.add_get("/audio/prepare", handle_audio_prepare)
     app.router.add_get("/audio/ready-catalog", handle_audio_ready_catalog)
     app.router.add_get("/audio/info", handle_audio_info)
