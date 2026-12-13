@@ -695,10 +695,87 @@ async def handle_player_page(request: web.Request) -> web.Response:
 
 _play_query_locks: dict[str, asyncio.Lock] = {}
 _play_query_cache: dict[str, tuple[str, str, int]] = {}
+_play_query_extra: dict[str, dict] = {}
 _play_query_meta: dict[str, tuple[str, int]] = {}
 _play_query_orig: dict[str, str] = {}
 _play_query_tasks: dict[str, asyncio.Task] = {}
+_search_results_cache: dict[str, tuple[float, list[dict]]] = {}
 _cache_v2_checked = False
+
+TRACK_ACCENT_PALETTE: list[str] = [
+    "#1DB954",
+    "#8B5CF6",
+    "#EC4899",
+    "#F59E0B",
+    "#38BDF8",
+    "#F43F5E",
+    "#10B981",
+    "#6366F1",
+]
+
+
+def _pick_track_accent(seed_str: str) -> str:
+    """Return a deterministic rich accent hex color for a track card."""
+    import hashlib
+    digest = hashlib.md5((seed_str or "hotel").encode("utf-8")).digest()
+    return TRACK_ACCENT_PALETTE[digest[0] % len(TRACK_ACCENT_PALETTE)]
+
+
+def _save_cache_index():
+    """Persist query->(mp3_path, metadata) index to cache/cache_index.json."""
+    try:
+        os.makedirs("cache", exist_ok=True)
+        index_path = os.path.join("cache", "cache_index.json")
+        tmp_path = index_path + ".tmp"
+        payload = {}
+        for k, val in list(_play_query_cache.items()):
+            mp3_path, title, dur = val
+            if mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+                extra = _play_query_extra.get(k) or {}
+                payload[k] = {
+                    "path": mp3_path,
+                    "title": title,
+                    "duration": int(dur),
+                    "id": extra.get("id", ""),
+                    "artist": extra.get("artist", ""),
+                    "album": extra.get("album", ""),
+                    "query": _play_query_orig.get(k, extra.get("query", k)),
+                    "accent": extra.get("accent", _pick_track_accent(title)),
+                }
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, index_path)
+    except Exception as e:
+        logger.debug(f"[WebServer] Could not save cache_index.json: {e}")
+
+
+def _load_cache_index():
+    """Reload previously cached MP3 metadata from cache/cache_index.json on startup."""
+    try:
+        index_path = os.path.join("cache", "cache_index.json")
+        if not os.path.isfile(index_path):
+            return
+        with open(index_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return
+        for k, entry in data.items():
+            mp3_path = entry.get("path")
+            if mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+                title = entry.get("title") or k
+                dur = int(entry.get("duration") or 200)
+                _play_query_cache[k] = (mp3_path, title, dur)
+                if entry.get("query"):
+                    _play_query_orig[k] = entry["query"]
+                _play_query_extra[k] = {
+                    "id": entry.get("id", ""),
+                    "artist": entry.get("artist", ""),
+                    "album": entry.get("album", ""),
+                    "query": entry.get("query", k),
+                    "accent": entry.get("accent") or _pick_track_accent(title),
+                }
+    except Exception as e:
+        logger.debug(f"[WebServer] Could not load cache_index.json: {e}")
 
 STARTER_CATALOG_WARM_QUERIES: list[str] = [
     "Saiyaara Faheem Abdullah",
@@ -733,6 +810,8 @@ def _ensure_og_cache_v2():
                 f.write("og_v2\n")
             _play_query_cache.clear()
             logger.info("[WebServer] Cleared legacy audio cache for OG track verification (v2).")
+        else:
+            _load_cache_index()
     except Exception as e:
         logger.warning(f"[WebServer] Could not verify cache v2 marker: {e}")
 
@@ -761,81 +840,263 @@ def _probe_mp3_duration_sec(mp3_path: str, fallback_sec: int = 210) -> int:
     return max(15, int(fallback_sec or 210))
 
 
-async def _resolve_query_audio(q: str, requester: str) -> tuple[str, str, int] | None:
+def _make_cache_key(q: str, track_id: str = "") -> str:
+    clean_id = (track_id or "").strip()
+    if clean_id and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", clean_id):
+        return f"id:{clean_id.lower()}"
+    return (q or "").strip().lower()
+
+
+def _lookup_cached_audio(q: str, track_id: str = "") -> tuple[str, tuple[str, str, int] | None]:
+    norm_q = (q or "").strip().lower()
+    keys = []
+    id_key = _make_cache_key(q, track_id)
+    if id_key:
+        keys.append(id_key)
+    if norm_q and norm_q not in keys:
+        keys.append(norm_q)
+    for k in keys:
+        cached = _play_query_cache.get(k)
+        mp3_path = cached[0] if cached else None
+        if cached and mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+            return k, cached
+    clean_id = (track_id or "").strip()
+    if clean_id and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", clean_id):
+        disk_path = os.path.join("cache", f"{clean_id}.mp3")
+        if os.path.exists(disk_path) and os.path.getsize(disk_path) > 10000:
+            dur = _probe_mp3_duration_sec(disk_path, 210)
+            res = (disk_path, q or clean_id, dur)
+            _play_query_cache[id_key] = res
+            return id_key, res
+    return id_key or norm_q, None
+
+
+async def _resolve_query_audio(
+    q: str,
+    requester: str,
+    track_id: str = "",
+    locked_title: str = "",
+    locked_artist: str = "",
+    locked_dur: int = 0,
+    locked_album: str = "",
+) -> tuple[str, str, int] | None:
     """Resolve, download/cache MP3, and return (mp3_path, title, exact_duration_sec)."""
     import hashlib
     from music import search_track_sync, download_track_audio_sync
 
     _ensure_og_cache_v2()
 
-    norm_key = q.lower()
-    _play_query_orig.setdefault(norm_key, q)
-    lock = _play_query_locks.get(norm_key)
+    norm_q = (q or "").strip().lower()
+    cache_key, existing = _lookup_cached_audio(q, track_id)
+    if existing:
+        return existing
+
+    if q:
+        _play_query_orig.setdefault(cache_key, q)
+        if norm_q:
+            _play_query_orig.setdefault(norm_q, q)
+
+    lock = _play_query_locks.get(cache_key)
     if lock is None:
         lock = asyncio.Lock()
-        _play_query_locks[norm_key] = lock
+        _play_query_locks[cache_key] = lock
 
     async with lock:
-        cached = _play_query_cache.get(norm_key)
-        mp3_path = cached[0] if cached else None
-        if cached and mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
-            return cached
+        _, existing2 = _lookup_cached_audio(q, track_id)
+        if existing2:
+            return existing2
 
         def _fetch_sync():
+            tid = (track_id or "").strip()
+            t_title = (locked_title or "").strip()
+            t_artist = (locked_artist or "").strip()
+            t_album = (locked_album or "").strip()
+            t_dur = int(locked_dur or 0)
+
+            # Fast deterministic path when Preview Card already locked track ID + metadata
+            if tid and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", tid) and t_title:
+                _play_query_meta[cache_key] = (t_title, t_dur or 200)
+                path = download_track_audio_sync(t_title, tid, q or t_title, t_dur, t_artist)
+                if path and os.path.exists(path) and os.path.getsize(path) > 10000:
+                    exact_dur = _probe_mp3_duration_sec(path, t_dur or 210)
+                    return (path, t_title, exact_dur), {
+                        "id": tid,
+                        "artist": t_artist,
+                        "album": t_album,
+                        "query": q or t_title,
+                        "accent": _pick_track_accent(tid or t_title),
+                    }
+
             track = search_track_sync(q, requester=requester)
             if track:
-                _play_query_meta[norm_key] = (track.title, int(track.duration_sec or 200))
+                _play_query_meta[cache_key] = (track.title, int(track.duration_sec or 200))
+                if norm_q:
+                    _play_query_meta[norm_q] = (track.title, int(track.duration_sec or 200))
                 path = download_track_audio_sync(
                     track.title, track.id, track.query or q, track.duration_sec, track.artist
                 )
                 if path and os.path.exists(path) and os.path.getsize(path) > 10000:
                     exact_dur = _probe_mp3_duration_sec(path, int(track.duration_sec or 210))
-                    return path, track.title, exact_dur
-            fallback_id = "q_" + hashlib.md5(norm_key.encode("utf-8")).hexdigest()[:12]
-            path = download_track_audio_sync(q, fallback_id, q, 0, "")
+                    return (path, track.title, exact_dur), {
+                        "id": track.id,
+                        "artist": track.artist,
+                        "album": track.album,
+                        "query": track.query or q,
+                        "accent": _pick_track_accent(track.id or track.title),
+                    }
+
+            fallback_id = tid if (tid and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", tid)) else (
+                "q_" + hashlib.md5((norm_q or cache_key).encode("utf-8")).hexdigest()[:12]
+            )
+            path = download_track_audio_sync(t_title or q, fallback_id, q, t_dur, t_artist)
             if path and os.path.exists(path) and os.path.getsize(path) > 10000:
-                exact_dur = _probe_mp3_duration_sec(path, 210)
-                return path, q, exact_dur
+                exact_dur = _probe_mp3_duration_sec(path, t_dur or 210)
+                return (path, t_title or q, exact_dur), {
+                    "id": fallback_id,
+                    "artist": t_artist,
+                    "album": t_album,
+                    "query": q,
+                    "accent": _pick_track_accent(fallback_id),
+                }
             return None
 
-        res = await asyncio.to_thread(_fetch_sync)
-        if res:
-            _play_query_cache[norm_key] = res
-        return res
+        bundle = await asyncio.to_thread(_fetch_sync)
+        if bundle:
+            res, extra = bundle
+            _play_query_cache[cache_key] = res
+            _play_query_extra[cache_key] = extra
+            if norm_q:
+                _play_query_cache[norm_q] = res
+                _play_query_extra[norm_q] = extra
+            if extra.get("id"):
+                id_k = f"id:{extra['id'].lower()}"
+                _play_query_cache[id_k] = res
+                _play_query_extra[id_k] = extra
+            _save_cache_index()
+            return res
+        return None
+
+
+async def handle_audio_search(request: web.Request) -> web.Response:
+    """Return ranked OG studio track Preview Cards for live Jukebox search."""
+    from music import search_track_candidates_sync
+
+    q = (request.query.get("q") or "").strip()
+    try:
+        limit = max(1, min(8, int(request.query.get("limit") or 5)))
+    except ValueError:
+        limit = 5
+
+    if len(q) < 2:
+        return web.json_response({"ok": True, "query": q, "results": []}, headers={"Access-Control-Allow-Origin": "*"})
+
+    _ensure_og_cache_v2()
+    cache_key = f"{limit}:{q.lower()}"
+    cached_entry = _search_results_cache.get(cache_key)
+    if cached_entry and (time.time() - cached_entry[0]) < 120.0:
+        cards = []
+        for item in cached_entry[1]:
+            c_copy = dict(item)
+            _, hit = _lookup_cached_audio(c_copy.get("query", ""), c_copy.get("id", ""))
+            if hit:
+                c_copy["ready"] = True
+                c_copy["duration"] = int(hit[2])
+                m, s = divmod(int(hit[2]), 60)
+                c_copy["duration_str"] = f"{m}:{s:02d}"
+            cards.append(c_copy)
+        return web.json_response({"ok": True, "query": q, "results": cards}, headers={"Access-Control-Allow-Origin": "*"})
+
+    try:
+        tracks = await asyncio.wait_for(
+            asyncio.to_thread(search_track_candidates_sync, q, limit, "Search"),
+            timeout=9.0,
+        )
+    except Exception as e:
+        logger.warning(f"[WebServer] /audio/search failed for '{q}': {e}")
+        return web.json_response(
+            {"ok": False, "query": q, "results": [], "error": str(e)},
+            status=500,
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    cards = []
+    for t in tracks:
+        _, hit = _lookup_cached_audio(t.query or t.title, t.id)
+        dur = int(hit[2]) if hit else int(t.duration_sec or 200)
+        m, s = divmod(dur, 60)
+        cards.append({
+            "id": t.id,
+            "title": t.title,
+            "artist": t.artist or "Original Artist",
+            "album": t.album or "",
+            "duration": dur,
+            "duration_str": f"{m}:{s:02d}",
+            "query": t.query or f"{t.title} {t.artist}".strip(),
+            "accent": _pick_track_accent(t.id or t.title),
+            "ready": hit is not None,
+        })
+
+    _search_results_cache[cache_key] = (time.time(), cards)
+    return web.json_response(
+        {"ok": True, "query": q, "results": cards},
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
 
 
 async def handle_audio_prepare(request: web.Request) -> web.Response:
     """Trigger background track resolution/download without blocking long HTTP requests, returning ready state + duration."""
     q = (request.query.get("q") or "").strip()
+    track_id = (request.query.get("id") or "").strip()
+    locked_title = (request.query.get("title") or "").strip()
+    locked_artist = (request.query.get("artist") or "").strip()
+    locked_album = (request.query.get("album") or "").strip()
+    try:
+        locked_dur = int(float(request.query.get("dur") or 0))
+    except ValueError:
+        locked_dur = 0
     requester = (request.query.get("req") or "Guest").strip() or "Guest"
-    if not q:
+    if not q and not track_id:
         return web.json_response({"ok": False, "error": "Missing ?q= query parameter"}, status=400)
 
     _ensure_og_cache_v2()
-    norm_key = q.lower()
-    _play_query_orig.setdefault(norm_key, q)
-
-    cached = _play_query_cache.get(norm_key)
-    if cached and cached[0] and os.path.exists(cached[0]) and os.path.getsize(cached[0]) > 10000:
+    cache_key, cached = _lookup_cached_audio(q, track_id)
+    if cached:
         _, title, duration_sec = cached
+        extra = _play_query_extra.get(cache_key) or {}
         return web.json_response(
-            {"ok": True, "ready": True, "query": q, "title": title, "duration": int(duration_sec)},
+            {
+                "ok": True,
+                "ready": True,
+                "id": extra.get("id", track_id),
+                "query": q or extra.get("query", ""),
+                "title": title,
+                "artist": extra.get("artist", locked_artist),
+                "album": extra.get("album", locked_album),
+                "accent": extra.get("accent", _pick_track_accent(track_id or title)),
+                "duration": int(duration_sec),
+            },
             headers={"Access-Control-Allow-Origin": "*"},
         )
 
-    task = _play_query_tasks.get(norm_key)
+    task = _play_query_tasks.get(cache_key)
     if task is None or task.done():
-        task = asyncio.create_task(_resolve_query_audio(q, requester))
-        _play_query_tasks[norm_key] = task
+        task = asyncio.create_task(
+            _resolve_query_audio(q, requester, track_id, locked_title, locked_artist, locked_dur, locked_album)
+        )
+        _play_query_tasks[cache_key] = task
 
     try:
         res = await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
     except asyncio.TimeoutError:
-        meta = _play_query_meta.get(norm_key)
-        payload = {"ok": True, "ready": False, "query": q, "status": "downloading"}
+        meta = _play_query_meta.get(cache_key) or _play_query_meta.get(q.lower())
+        payload = {"ok": True, "ready": False, "query": q, "id": track_id, "status": "downloading"}
         if meta:
             payload["title"] = meta[0]
             payload["duration"] = int(meta[1])
+        elif locked_title:
+            payload["title"] = locked_title
+            if locked_dur > 0:
+                payload["duration"] = locked_dur
         return web.json_response(
             payload,
             headers={"Access-Control-Allow-Origin": "*"},
@@ -855,8 +1116,19 @@ async def handle_audio_prepare(request: web.Request) -> web.Response:
         )
 
     _, title, duration_sec = res
+    extra = _play_query_extra.get(cache_key) or {}
     return web.json_response(
-        {"ok": True, "ready": True, "query": q, "title": title, "duration": int(duration_sec)},
+        {
+            "ok": True,
+            "ready": True,
+            "id": extra.get("id", track_id),
+            "query": q,
+            "title": title,
+            "artist": extra.get("artist", locked_artist),
+            "album": extra.get("album", locked_album),
+            "accent": extra.get("accent", _pick_track_accent(track_id or title)),
+            "duration": int(duration_sec),
+        },
         headers={"Access-Control-Allow-Origin": "*"},
     )
 
@@ -865,12 +1137,19 @@ async def handle_audio_ready_catalog(request: web.Request) -> web.Response:
     """Return currently cached & ready starter/catalog tracks so Unity rooms can begin with 0s download wait."""
     _ensure_og_cache_v2()
     ready_tracks = []
+    seen_paths: set[str] = set()
     for norm_key, cached in list(_play_query_cache.items()):
         mp3_path, title, duration_sec = cached
-        if mp3_path and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+        if mp3_path and mp3_path not in seen_paths and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
+            seen_paths.add(mp3_path)
+            extra = _play_query_extra.get(norm_key) or {}
             ready_tracks.append({
-                "query": _play_query_orig.get(norm_key, norm_key),
+                "id": extra.get("id", ""),
+                "query": _play_query_orig.get(norm_key, extra.get("query", norm_key)),
                 "title": title,
+                "artist": extra.get("artist", ""),
+                "album": extra.get("album", ""),
+                "accent": extra.get("accent", _pick_track_accent(title)),
                 "duration": int(duration_sec),
             })
     return web.json_response(
@@ -893,11 +1172,12 @@ async def _prewarm_starter_catalog_loop():
 async def handle_audio_info(request: web.Request) -> web.Response:
     """Pre-warm cache if needed and return exact MP3 duration + title for client/server sync."""
     q = (request.query.get("q") or "").strip()
+    track_id = (request.query.get("id") or "").strip()
     requester = (request.query.get("req") or "Guest").strip() or "Guest"
-    if not q:
+    if not q and not track_id:
         return web.json_response({"ok": False, "error": "Missing ?q= query parameter"}, status=400)
 
-    res = await _resolve_query_audio(q, requester)
+    res = await _resolve_query_audio(q, requester, track_id=track_id)
     if not res:
         return web.json_response({"ok": False, "error": f"Could not resolve song: {q}"}, status=404)
 
@@ -916,11 +1196,16 @@ async def handle_audio_info(request: web.Request) -> web.Response:
 async def handle_audio_play_query(request: web.Request) -> web.StreamResponse:
     """Resolve a song query via canonical OG track search/download and serve the cached MP3 for Highrise PlayMusicURL."""
     q = (request.query.get("q") or "").strip()
+    track_id = (request.query.get("id") or "").strip()
+    locked_title = (request.query.get("title") or "").strip()
+    locked_artist = (request.query.get("artist") or "").strip()
     requester = (request.query.get("req") or "Guest").strip() or "Guest"
-    if not q:
+    if not q and not track_id:
         return web.Response(status=400, text="Missing ?q= query parameter")
 
-    res = await _resolve_query_audio(q, requester)
+    res = await _resolve_query_audio(
+        q, requester, track_id=track_id, locked_title=locked_title, locked_artist=locked_artist
+    )
     if not res:
         return web.Response(status=404, text=f"Could not resolve song: {q}")
 
@@ -6354,6 +6639,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/casino", handle_casino_api)
     app.router.add_get("/api/bot-wardrobe", handle_bot_wardrobe_api)
     app.router.add_post("/api/bot-outfit", handle_bot_outfit_post)
+    app.router.add_get("/audio/search", handle_audio_search)
     app.router.add_get("/audio/prepare", handle_audio_prepare)
     app.router.add_get("/audio/ready-catalog", handle_audio_ready_catalog)
     app.router.add_get("/audio/info", handle_audio_info)

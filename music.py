@@ -179,51 +179,47 @@ def score_youtube_candidate(c: dict, query: str) -> float:
     return score
 
 
-def search_youtube_sync(query: str, requester: str = "Anonymous") -> Track | None:
-    """Search YouTube for the widely accepted, canonical version of a track using multi-candidate ranking."""
-    query = query.strip()
-    if not query:
-        return None
-
-    # 1. Direct YouTube URL or Video ID check
-    url_match = re.search(r"(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})", query)
-    if url_match:
-        video_id = url_match.group(1)
-        search_url = f"https://www.youtube.com/watch?v={video_id}"
-        try:
-            import yt_dlp
-            opts = {"quiet": True, "extract_flat": True}
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(search_url, download=False)
-                t_title = info.get("title") or query
-                dur_sec = info.get("duration") or 210
-                m, s = divmod(int(dur_sec), 60)
-                dur_str = f"{m}:{s:02d}"
-                return Track(
-                    id=video_id,
-                    title=t_title,
-                    duration_str=dur_str,
-                    duration_sec=int(dur_sec),
-                    requester=requester,
-                    thumbnail=f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
-                    url=search_url,
-                    query=query,
-                )
-        except Exception:
+def _build_direct_url_track(query: str, video_id: str, requester: str = "Anonymous") -> Track:
+    """Resolve a direct YouTube URL or 11-char video ID into a Track."""
+    search_url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        import yt_dlp
+        opts = {"quiet": True, "extract_flat": True}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(search_url, download=False)
+            t_title = info.get("title") or query
+            dur_sec = int(info.get("duration") or 210)
+            m, s = divmod(dur_sec, 60)
             return Track(
                 id=video_id,
-                title=query,
-                duration_str="3:30",
-                duration_sec=210,
+                title=t_title,
+                duration_str=f"{m}:{s:02d}",
+                duration_sec=dur_sec,
                 requester=requester,
                 thumbnail=f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
                 url=search_url,
                 query=query,
+                artist=info.get("artist") or info.get("uploader") or "",
+                album=info.get("album") or "",
             )
+    except Exception:
+        return Track(
+            id=video_id,
+            title=query,
+            duration_str="3:30",
+            duration_sec=210,
+            requester=requester,
+            thumbnail=f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
+            url=search_url,
+            query=query,
+        )
 
+
+def _search_youtube_ranked(query: str, requester: str = "Anonymous") -> list[tuple[float, dict]]:
+    """Return scored canonical candidates from YouTube search."""
     candidates = []
 
-    # 2. Strategy A: Use yt-dlp flat search (fast, structured, includes view counts and channels)
+    # Strategy A: Use yt-dlp flat search (fast, structured, includes view counts and channels)
     try:
         import yt_dlp
         ydl_search_opts = {
@@ -248,7 +244,7 @@ def search_youtube_sync(query: str, requester: str = "Anonymous") -> Track | Non
     except Exception as e:
         logger.debug(f"yt-dlp search error: {e}")
 
-    # 3. Strategy B: Scrape web search results as resilient fallback if yt-dlp yielded few results
+    # Strategy B: Scrape web search results as resilient fallback if yt-dlp yielded few results
     if len(candidates) < 3:
         try:
             query_encoded = urllib.parse.quote_plus(query)
@@ -264,8 +260,8 @@ def search_youtube_sync(query: str, requester: str = "Anonymous") -> Track | Non
                 },
             )
             with urllib.request.urlopen(req, timeout=6) as response:
-                html = response.read().decode("utf-8", errors="ignore")
-            match = re.search(r"var ytInitialData = ({.*?});</script>", html)
+                page_html = response.read().decode("utf-8", errors="ignore")
+            match = re.search(r"var ytInitialData = ({.*?});</script>", page_html)
             if match:
                 data = json.loads(match.group(1))
                 contents = data["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]["sectionListRenderer"]["contents"]
@@ -295,22 +291,32 @@ def search_youtube_sync(query: str, requester: str = "Anonymous") -> Track | Non
             logger.debug(f"HTML search parsing error: {html_err}")
 
     if not candidates:
-        logger.warning(f"No YouTube candidates found for query: '{query}'")
-        return None
+        return []
 
-    # 4. Rank candidates by canonical score
     scored_candidates = []
     for c in candidates:
         sc = score_youtube_candidate(c, query)
         scored_candidates.append((sc, c))
-
     scored_candidates.sort(key=lambda x: x[0], reverse=True)
+    return scored_candidates
+
+
+def search_youtube_sync(query: str, requester: str = "Anonymous") -> Track | None:
+    """Search YouTube for the widely accepted, canonical version of a track using multi-candidate ranking."""
+    query = query.strip()
+    if not query:
+        return None
+
+    url_match = re.search(r"(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})", query)
+    if url_match:
+        return _build_direct_url_track(query, url_match.group(1), requester)
+
+    scored_candidates = _search_youtube_ranked(query, requester)
+    if not scored_candidates:
+        logger.warning(f"No YouTube candidates found for query: '{query}'")
+        return None
+
     best_score, best_candidate = scored_candidates[0]
-
-    # If all candidates got filtered out (e.g. extreme mismatch), pick best candidate available
-    if best_score <= -990.0 and candidates:
-        best_candidate = candidates[0]
-
     v_id = best_candidate["id"]
     dur_sec = int(best_candidate.get("duration") or 210)
     m, s = divmod(dur_sec, 60)
@@ -334,51 +340,22 @@ def search_youtube_sync(query: str, requester: str = "Anonymous") -> Track | Non
     )
 
 
-def search_ytmusic_sync(query: str, requester: str = "Anonymous") -> Track | None:
-    """Search YouTube Music for canonical studio track, filtering out unwanted remixes and covers."""
-    query = query.strip()
+def search_track_candidates_sync(query: str, limit: int = 5, requester: str = "Anonymous") -> list[Track]:
+    """Return up to `limit` ranked OG studio Track candidates for Search Preview Cards."""
+    query = (query or "").strip()
     if not query:
-        return None
+        return []
 
-    # 1. Direct YouTube URL or Video ID check
+    limit = max(1, min(10, int(limit or 5)))
+
     url_match = re.search(r"(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})", query)
     if url_match:
-        video_id = url_match.group(1)
-        search_url = f"https://www.youtube.com/watch?v={video_id}"
-        try:
-            import yt_dlp
-            opts = {"quiet": True, "extract_flat": True}
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(search_url, download=False)
-                t_title = info.get("title") or query
-                dur_sec = info.get("duration") or 210
-                m, s = divmod(int(dur_sec), 60)
-                dur_str = f"{m}:{s:02d}"
-                return Track(
-                    id=video_id,
-                    title=t_title,
-                    duration_str=dur_str,
-                    duration_sec=int(dur_sec),
-                    requester=requester,
-                    thumbnail=f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
-                    url=search_url,
-                    query=query,
-                    artist=info.get("artist") or info.get("uploader") or "",
-                    album=info.get("album") or "",
-                )
-        except Exception:
-            return Track(
-                id=video_id,
-                title=query,
-                duration_str="3:30",
-                duration_sec=210,
-                requester=requester,
-                thumbnail=f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
-                url=search_url,
-                query=query,
-            )
+        return [_build_direct_url_track(query, url_match.group(1), requester)]
 
     user_wants_remix = user_requested_variant(query)
+    results: list[Track] = []
+    seen_ids: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
 
     yt = get_ytmusic()
     if yt:
@@ -404,11 +381,9 @@ def search_ytmusic_sync(query: str, requester: str = "Anonymous") -> Track | Non
                         dur_sec = parse_duration_str(dur_str)
                     dur_sec = int(dur_sec or 0)
 
-                    # Hard duration sanity bounds
                     if dur_sec > 0 and (dur_sec < 45 or dur_sec > 750):
                         continue
 
-                    # Reject remixes / covers / slowed / reverb / karaoke unless requested
                     combined_meta = f"{title} {artist_str} {album_str}"
                     if has_unwanted_variant(combined_meta, query) and not user_wants_remix:
                         continue
@@ -417,7 +392,6 @@ def search_ytmusic_sync(query: str, requester: str = "Anonymous") -> Track | Non
                     matched = q_words.intersection(meta_words)
                     overlap = len(matched) / max(1, len(q_words))
 
-                    # Enforce query relevance so unrelated songs are never returned
                     if len(q_words) >= 2 and overlap < 0.5:
                         continue
                     if len(q_words) == 1 and overlap < 1.0:
@@ -453,32 +427,72 @@ def search_ytmusic_sync(query: str, requester: str = "Anonymous") -> Track | Non
                 return scored
 
             candidates = _score_ytm_results(yt.search(query, filter="songs"))
-            if not candidates:
-                candidates = _score_ytm_results(yt.search(query))
+            if len(candidates) < limit:
+                extra = _score_ytm_results(yt.search(query))
+                candidates.extend(extra)
+                candidates.sort(key=lambda x: x[0], reverse=True)
 
-            if candidates:
-                best_score, best = candidates[0]
-                logger.info(
-                    f"YTMusic resolved '{query}' -> '{best['title']}' by {best['artist']} "
-                    f"({best['album']}) [Score: {best_score:.1f}, {best['id']}]"
-                )
-                return Track(
-                    id=best["id"],
-                    title=best["title"],
-                    duration_str=best["duration_str"],
-                    duration_sec=best["duration_sec"],
+            for sc, item in candidates:
+                vid = item["id"]
+                pair = (clean_search_query(item["title"]).lower(), (item["artist"] or "").lower())
+                if vid in seen_ids or pair in seen_pairs:
+                    continue
+                seen_ids.add(vid)
+                seen_pairs.add(pair)
+                primary_artist = (item["artist"] or "").split(",")[0].strip()
+                canonical_q = f"{item['title']} {primary_artist}".strip() if primary_artist else item["title"]
+                results.append(Track(
+                    id=vid,
+                    title=item["title"],
+                    duration_str=item["duration_str"],
+                    duration_sec=item["duration_sec"],
                     requester=requester,
-                    thumbnail=best["thumbnail"],
-                    url=best["url"],
-                    query=query,
-                    artist=best["artist"],
-                    album=best["album"],
-                )
+                    thumbnail=item["thumbnail"],
+                    url=item["url"],
+                    query=canonical_q,
+                    artist=item["artist"],
+                    album=item["album"],
+                ))
+                if len(results) >= limit:
+                    return results
         except Exception as e:
-            logger.warning(f"YTMusic search failed for '{query}': {e}")
+            logger.warning(f"YTMusic candidate search failed for '{query}': {e}")
 
-    # Fallback to standard YouTube search if YTMusic is unavailable or returns no candidates
-    return search_youtube_sync(query, requester)
+    # Fill remaining slots from ranked YouTube search if needed
+    if len(results) < limit:
+        yt_candidates = _search_youtube_ranked(query, requester)
+        for sc, c in yt_candidates:
+            if sc <= -990.0 and results:
+                continue
+            vid = c["id"]
+            if vid in seen_ids:
+                continue
+            seen_ids.add(vid)
+            dur_sec = int(c.get("duration") or 210)
+            m, s = divmod(dur_sec, 60)
+            clean_t = clean_search_query(c["title"])
+            results.append(Track(
+                id=vid,
+                title=clean_t,
+                duration_str=f"{m}:{s:02d}",
+                duration_sec=dur_sec,
+                requester=requester,
+                thumbnail=f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
+                url=c["url"],
+                query=f"{clean_t} {c.get('channel', '')}".strip(),
+                artist=c.get("channel", ""),
+                album="",
+            ))
+            if len(results) >= limit:
+                break
+
+    return results
+
+
+def search_ytmusic_sync(query: str, requester: str = "Anonymous") -> Track | None:
+    """Search YouTube Music for canonical studio track, filtering out unwanted remixes and covers."""
+    matches = search_track_candidates_sync(query, limit=1, requester=requester)
+    return matches[0] if matches else None
 
 
 def search_track_sync(query: str, requester: str = "Anonymous") -> Track | None:
@@ -811,6 +825,24 @@ def resolve_audio_stream_source_sync(track: Track) -> str | None:
     return None
 
 
+def _mp3_postprocessor_opts() -> dict:
+    """Shared yt-dlp ffmpeg options: trim dead intro silence and write fast-start 128k CBR MP3."""
+    return {
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "128",
+        }],
+        "postprocessor_args": {
+            "extractaudio": [
+                "-af", "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-50dB",
+                "-b:a", "128k",
+                "-write_xing", "0",
+            ]
+        },
+    }
+
+
 def download_track_audio_sync(
     title: str, video_id: str, query: str = "", target_duration: int = 0, artist: str = ""
 ) -> str | None:
@@ -826,6 +858,7 @@ def download_track_audio_sync(
         return out_file
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    pp_opts = _mp3_postprocessor_opts()
     is_url = bool(re.search(r"https?://|(?:v=|\/|youtu\.be\/)[0-9A-Za-z_-]{11}", query))
     clean_title = clean_search_query(title)
     primary_artist = artist.split(",")[0].strip() if artist else ""
@@ -854,11 +887,7 @@ def download_track_audio_sync(
                     "retries": 2,
                     "socket_timeout": 8,
                     "ffmpeg_location": ffmpeg_exe,
-                    "postprocessors": [{
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": "128",
-                    }],
+                    **pp_opts,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts_saavn) as ydl:
                     ydl.download([saavn_url])
@@ -886,11 +915,7 @@ def download_track_audio_sync(
                         "player_client": ["android_vr", "tv_simply", "ios", "android", "web"]
                     }
                 },
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "128",
-                }],
+                **pp_opts,
             }
             with yt_dlp.YoutubeDL(ydl_opts_yt) as ydl:
                 ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
@@ -915,11 +940,7 @@ def download_track_audio_sync(
                     "retries": 2,
                     "socket_timeout": 8,
                     "ffmpeg_location": ffmpeg_exe,
-                    "postprocessors": [{
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": "128",
-                    }],
+                    **pp_opts,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts_saavn) as ydl:
                     ydl.download([saavn_url])
@@ -940,11 +961,7 @@ def download_track_audio_sync(
             "retries": 2,
             "socket_timeout": 8,
             "ffmpeg_location": ffmpeg_exe,
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "128",
-            }],
+            **pp_opts,
         }
         with yt_dlp.YoutubeDL(ydl_opts_sc) as ydl:
             info = ydl.extract_info(f"scsearch8:{search_term}", download=False)
