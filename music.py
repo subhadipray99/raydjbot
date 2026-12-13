@@ -826,7 +826,7 @@ def resolve_audio_stream_source_sync(track: Track) -> str | None:
 
 
 def _mp3_postprocessor_opts() -> dict:
-    """Shared yt-dlp ffmpeg options: trim dead intro silence and write fast-start 128k CBR MP3."""
+    """Shared yt-dlp ffmpeg options: 128k CBR MP3 with full Xing/Info header for accurate AVProVideo duration."""
     return {
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
@@ -835,9 +835,8 @@ def _mp3_postprocessor_opts() -> dict:
         }],
         "postprocessor_args": {
             "extractaudio": [
-                "-af", "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-50dB",
                 "-b:a", "128k",
-                "-write_xing", "0",
+                "-write_xing", "1",
             ]
         },
     }

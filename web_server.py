@@ -794,30 +794,31 @@ STARTER_CATALOG_WARM_QUERIES: list[str] = [
 
 
 def _ensure_og_cache_v2():
-    """Purge any pre-v2 cached MP3 files once so previously cached remixes are never re-served."""
+    """Purge legacy/headerless MP3 files once (v3 preserves Xing/Info duration headers for Windows MediaFoundation)."""
     global _cache_v2_checked
     if _cache_v2_checked:
         return
     _cache_v2_checked = True
     cache_dir = "cache"
-    marker = os.path.join(cache_dir, ".og_v2")
+    marker = os.path.join(cache_dir, ".og_v3")
     try:
         os.makedirs(cache_dir, exist_ok=True)
         if not os.path.exists(marker):
             for fname in os.listdir(cache_dir):
-                if fname.endswith((".mp3", ".m4a", ".webm", ".opus")):
+                if fname.endswith((".mp3", ".m4a", ".webm", ".opus")) or fname == "cache_index.json":
                     try:
                         os.remove(os.path.join(cache_dir, fname))
                     except Exception:
                         pass
             with open(marker, "w", encoding="utf-8") as f:
-                f.write("og_v2\n")
+                f.write("og_v3\n")
             _play_query_cache.clear()
-            logger.info("[WebServer] Cleared legacy audio cache for OG track verification (v2).")
+            _play_query_extra.clear()
+            logger.info("[WebServer] Cleared headerless audio cache for Xing MP3 verification (v3).")
         else:
             _load_cache_index()
     except Exception as e:
-        logger.warning(f"[WebServer] Could not verify cache v2 marker: {e}")
+        logger.warning(f"[WebServer] Could not verify cache v3 marker: {e}")
 
 
 def _probe_mp3_duration_sec(mp3_path: str, fallback_sec: int = 210) -> int:
