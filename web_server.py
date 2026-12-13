@@ -794,31 +794,31 @@ STARTER_CATALOG_WARM_QUERIES: list[str] = [
 
 
 def _ensure_og_cache_v2():
-    """Purge legacy/headerless MP3 files once (v3 preserves Xing/Info duration headers for Windows MediaFoundation)."""
+    """Purge legacy/truncated MP3 files once (v4 guarantees atomic temp-file publish after full transcode)."""
     global _cache_v2_checked
     if _cache_v2_checked:
         return
     _cache_v2_checked = True
     cache_dir = "cache"
-    marker = os.path.join(cache_dir, ".og_v3")
+    marker = os.path.join(cache_dir, ".og_v4")
     try:
         os.makedirs(cache_dir, exist_ok=True)
         if not os.path.exists(marker):
             for fname in os.listdir(cache_dir):
-                if fname.endswith((".mp3", ".m4a", ".webm", ".opus")) or fname == "cache_index.json":
+                if fname.endswith((".mp3", ".m4a", ".webm", ".opus")) or fname == "cache_index.json" or fname.startswith(".tmp_"):
                     try:
                         os.remove(os.path.join(cache_dir, fname))
                     except Exception:
                         pass
             with open(marker, "w", encoding="utf-8") as f:
-                f.write("og_v3\n")
+                f.write("og_v4\n")
             _play_query_cache.clear()
             _play_query_extra.clear()
-            logger.info("[WebServer] Cleared headerless audio cache for Xing MP3 verification (v3).")
+            logger.info("[WebServer] Cleared audio cache for atomic Xing MP3 verification (v4).")
         else:
             _load_cache_index()
     except Exception as e:
-        logger.warning(f"[WebServer] Could not verify cache v3 marker: {e}")
+        logger.warning(f"[WebServer] Could not verify cache v4 marker: {e}")
 
 
 def _probe_mp3_duration_sec(mp3_path: str, fallback_sec: int = 210) -> int:
@@ -867,8 +867,9 @@ def _lookup_cached_audio(q: str, track_id: str = "") -> tuple[str, tuple[str, st
             return k, cached
     clean_id = (track_id or "").strip()
     if clean_id and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", clean_id):
+        in_flight = _play_query_tasks.get(id_key)
         disk_path = os.path.join("cache", f"{clean_id}.mp3")
-        if os.path.exists(disk_path) and os.path.getsize(disk_path) > 10000:
+        if (in_flight is None or in_flight.done()) and os.path.exists(disk_path) and os.path.getsize(disk_path) > 10000:
             dur = _probe_mp3_duration_sec(disk_path, 210)
             res = (disk_path, q or clean_id, dur)
             _play_query_cache[id_key] = res

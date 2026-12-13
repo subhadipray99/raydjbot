@@ -1,17 +1,81 @@
 import asyncio
+import glob
 import html
 import json
 import logging
 import math
 import os
 import re
+import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass
 import config
 
 logger = logging.getLogger("MusicManager")
+
+_DOWNLOAD_LOCKS_GUARD = threading.Lock()
+_DOWNLOAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_download_lock(video_id: str) -> threading.Lock:
+    """Return a per-track mutex so concurrent callers never read or overwrite an in-flight transcode."""
+    key = (video_id or "default").strip().lower()
+    with _DOWNLOAD_LOCKS_GUARD:
+        lock = _DOWNLOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DOWNLOAD_LOCKS[key] = lock
+        return lock
+
+
+def _probe_audio_duration_ffmpeg(mp3_path: str, ffmpeg_exe: str) -> int:
+    """Probe encoded audio duration in seconds using ffmpeg stderr output."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", mp3_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+        if m:
+            h, mn, sec = int(m.group(1)), int(m.group(2)), float(m.group(3))
+            return int(round(h * 3600 + mn * 60 + sec))
+    except Exception:
+        pass
+    return 0
+
+
+def _cleanup_temp_prefix(tmp_prefix: str) -> None:
+    """Remove any intermediate yt-dlp/ffmpeg files sharing tmp_prefix."""
+    for path in glob.glob(f"{tmp_prefix}.*"):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def _publish_temp_mp3(tmp_mp3: str, out_file: str, ffmpeg_exe: str, target_duration: int = 0) -> bool:
+    """Validate completed transcode (rejecting short previews for full tracks) and atomically move into cache."""
+    if not os.path.exists(tmp_mp3) or os.path.getsize(tmp_mp3) <= 10000:
+        return False
+    dur = _probe_audio_duration_ffmpeg(tmp_mp3, ffmpeg_exe)
+    if target_duration >= 90 and 0 < dur < 45:
+        logger.warning(
+            f"Discarding truncated preview ({dur}s vs target {target_duration}s) at {tmp_mp3}"
+        )
+        try:
+            os.remove(tmp_mp3)
+        except Exception:
+            pass
+        return False
+    os.replace(tmp_mp3, out_file)
+    return True
 
 _ytmusic_instance = None
 
@@ -853,135 +917,125 @@ def download_track_audio_sync(
     os.makedirs(cache_dir, exist_ok=True)
     out_file = os.path.join(cache_dir, f"{video_id}.mp3")
 
-    if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
-        return out_file
+    with _get_download_lock(video_id):
+        if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
+            return out_file
 
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    pp_opts = _mp3_postprocessor_opts()
-    is_url = bool(re.search(r"https?://|(?:v=|\/|youtu\.be\/)[0-9A-Za-z_-]{11}", query))
-    clean_title = clean_search_query(title)
-    primary_artist = artist.split(",")[0].strip() if artist else ""
-    if is_url:
-        search_term = clean_title
-    elif clean_title and primary_artist and primary_artist.lower() not in clean_title.lower():
-        search_term = f"{clean_title} {primary_artist}".strip()
-    else:
-        search_term = clean_title or query.strip()
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        pp_opts = _mp3_postprocessor_opts()
+        is_url = bool(re.search(r"https?://|(?:v=|\/|youtu\.be\/)[0-9A-Za-z_-]{11}", query))
+        clean_title = clean_search_query(title)
+        primary_artist = artist.split(",")[0].strip() if artist else ""
+        if is_url:
+            search_term = clean_title
+        elif clean_title and primary_artist and primary_artist.lower() not in clean_title.lower():
+            search_term = f"{clean_title} {primary_artist}".strip()
+        else:
+            search_term = clean_title or query.strip()
 
-    # Strategy: If not a direct YouTube link, try JioSaavn FIRST (fastest, unblocked, official studio audio)
-    if not is_url:
-        saavn_url = search_jiosaavn_sync(title, artist, query, target_duration)
-        if not saavn_url and query:
-            saavn_url = search_jiosaavn_sync(query, artist, query, target_duration)
-
-        if saavn_url:
-            logger.info(f"Attempting official JioSaavn download for '{title}' ({saavn_url})...")
-            try:
-                ydl_opts_saavn = {
-                    "format": "bestaudio/best",
-                    "outtmpl": os.path.join(cache_dir, f"{video_id}.%(ext)s"),
-                    "quiet": True,
-                    "no_warnings": True,
-                    "ignoreerrors": True,
-                    "retries": 2,
-                    "socket_timeout": 8,
-                    "ffmpeg_location": ffmpeg_exe,
-                    **pp_opts,
-                }
-                with yt_dlp.YoutubeDL(ydl_opts_saavn) as ydl:
-                    ydl.download([saavn_url])
-                    if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
-                        logger.info(f"Successfully downloaded official licensed audio from JioSaavn for '{title}' ({video_id})")
-                        return out_file
-            except Exception as saavn_err:
-                logger.warning(f"JioSaavn download failed for '{title}': {saavn_err}")
-
-    # Fallback / Direct YouTube Link: Try YouTube (only when video_id is a valid 11-char YT ID)
-    if re.fullmatch(r"[0-9A-Za-z_-]{11}", video_id or ""):
-        try:
-            ydl_opts_yt = {
-                "format": "18/140/251/bestaudio/best",
-                "outtmpl": os.path.join(cache_dir, f"{video_id}.%(ext)s"),
+        def _try_ytdlp_download(url: str, extra_opts: dict | None = None) -> bool:
+            tmp_prefix = os.path.join(cache_dir, f".tmp_{video_id}_{uuid.uuid4().hex[:8]}")
+            tmp_mp3 = f"{tmp_prefix}.mp3"
+            opts = {
+                "format": "bestaudio/best",
+                "outtmpl": f"{tmp_prefix}.%(ext)s",
                 "quiet": True,
                 "no_warnings": True,
-                "retries": 1,
-                "extractor_retries": 1,
-                "socket_timeout": 6,
+                "ignoreerrors": True,
+                "retries": 2,
+                "socket_timeout": 8,
                 "ffmpeg_location": ffmpeg_exe,
-                "js_runtimes": {"node": {}},
-                "extractor_args": {
-                    "youtube": {
-                        "player_client": ["android_vr", "tv_simply", "ios", "android", "web"]
-                    }
-                },
                 **pp_opts,
             }
-            with yt_dlp.YoutubeDL(ydl_opts_yt) as ydl:
-                ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
-                if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
+            if extra_opts:
+                opts.update(extra_opts)
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+                return _publish_temp_mp3(tmp_mp3, out_file, ffmpeg_exe, target_duration)
+            finally:
+                _cleanup_temp_prefix(tmp_prefix)
+
+        # Strategy: If not a direct YouTube link, try JioSaavn FIRST (fastest, unblocked, official studio audio)
+        if not is_url:
+            saavn_url = search_jiosaavn_sync(title, artist, query, target_duration)
+            if not saavn_url and query:
+                saavn_url = search_jiosaavn_sync(query, artist, query, target_duration)
+
+            if saavn_url:
+                logger.info(f"Attempting official JioSaavn download for '{title}' ({saavn_url})...")
+                try:
+                    if _try_ytdlp_download(saavn_url):
+                        logger.info(f"Successfully downloaded official licensed audio from JioSaavn for '{title}' ({video_id})")
+                        return out_file
+                except Exception as saavn_err:
+                    logger.warning(f"JioSaavn download failed for '{title}': {saavn_err}")
+
+        # Fallback / Direct YouTube Link: Try YouTube (only when video_id is a valid 11-char YT ID)
+        if re.fullmatch(r"[0-9A-Za-z_-]{11}", video_id or ""):
+            try:
+                if _try_ytdlp_download(
+                    f"https://www.youtube.com/watch?v={video_id}",
+                    {
+                        "format": "18/140/251/bestaudio/best",
+                        "ignoreerrors": False,
+                        "retries": 1,
+                        "extractor_retries": 1,
+                        "socket_timeout": 6,
+                        "js_runtimes": {"node": {}},
+                        "extractor_args": {
+                            "youtube": {
+                                "player_client": ["android_vr", "tv_simply", "ios", "android", "web"]
+                            }
+                        },
+                    },
+                ):
                     logger.info(f"Downloaded audio from YouTube for '{title}' ({video_id})")
                     return out_file
-        except Exception as e:
-            logger.warning(f"YouTube download failed for '{title}': {e}")
+            except Exception as e:
+                logger.warning(f"YouTube download failed for '{title}': {e}")
 
-    # If it was a direct URL and YouTube failed, now try JioSaavn fallback
-    if is_url:
-        saavn_url = search_jiosaavn_sync(title, artist, query, target_duration)
-        if saavn_url:
-            logger.info(f"Attempting JioSaavn download fallback for '{title}'...")
-            try:
-                ydl_opts_saavn = {
-                    "format": "bestaudio/best",
-                    "outtmpl": os.path.join(cache_dir, f"{video_id}.%(ext)s"),
-                    "quiet": True,
-                    "no_warnings": True,
-                    "ignoreerrors": True,
-                    "retries": 2,
-                    "socket_timeout": 8,
-                    "ffmpeg_location": ffmpeg_exe,
-                    **pp_opts,
-                }
-                with yt_dlp.YoutubeDL(ydl_opts_saavn) as ydl:
-                    ydl.download([saavn_url])
-                    if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
-                        return out_file
-            except Exception:
-                pass
-
-    # Tier 3: Resilient SoundCloud search fallback (for indie tracks not on official services)
-    logger.info(f"Attempting resilient SoundCloud search fallback for '{search_term}'...")
-    try:
-        ydl_opts_sc = {
-            "format": "bestaudio/best",
-            "outtmpl": os.path.join(cache_dir, f"{video_id}.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-            "ignoreerrors": True,
-            "retries": 2,
-            "socket_timeout": 8,
-            "ffmpeg_location": ffmpeg_exe,
-            **pp_opts,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts_sc) as ydl:
-            info = ydl.extract_info(f"scsearch8:{search_term}", download=False)
-            raw_entries = info.get("entries") or []
-            candidates = rank_soundcloud_candidates(raw_entries, search_term, target_duration, artist)
-            for e in candidates:
-                target_url = e.get("webpage_url") or e.get("url")
-                if not target_url:
-                    continue
-                dur = e.get("duration") or 0
+        # If it was a direct URL and YouTube failed, now try JioSaavn fallback
+        if is_url:
+            saavn_url = search_jiosaavn_sync(title, artist, query, target_duration)
+            if saavn_url:
+                logger.info(f"Attempting JioSaavn download fallback for '{title}'...")
                 try:
-                    logger.info(f"Trying SoundCloud candidate: '{e.get('title')}' ({dur:.0f}s)")
-                    ydl.download([target_url])
-                    if os.path.exists(out_file) and os.path.getsize(out_file) > 10000:
-                        logger.info(f"Successfully downloaded audio from SoundCloud for '{search_term}' ({video_id})")
+                    if _try_ytdlp_download(saavn_url):
                         return out_file
-                except Exception as candidate_err:
-                    logger.debug(f"Candidate '{e.get('title')}' failed: {candidate_err}. Trying next candidate...")
+                except Exception:
+                    pass
 
-    except Exception as e:
-        logger.warning(f"SoundCloud fallback search failed for '{search_term}': {e}")
+        # Tier 3: Resilient SoundCloud search fallback (for indie tracks not on official services)
+        logger.info(f"Attempting resilient SoundCloud search fallback for '{search_term}'...")
+        try:
+            ydl_opts_sc = {
+                "format": "bestaudio/best",
+                "quiet": True,
+                "no_warnings": True,
+                "ignoreerrors": True,
+                "retries": 2,
+                "socket_timeout": 8,
+            }
+            with yt_dlp.YoutubeDL(ydl_opts_sc) as ydl:
+                info = ydl.extract_info(f"scsearch8:{search_term}", download=False)
+                raw_entries = info.get("entries") or []
+                candidates = rank_soundcloud_candidates(raw_entries, search_term, target_duration, artist)
+                for e in candidates:
+                    target_url = e.get("webpage_url") or e.get("url")
+                    if not target_url:
+                        continue
+                    dur = e.get("duration") or 0
+                    try:
+                        logger.info(f"Trying SoundCloud candidate: '{e.get('title')}' ({dur:.0f}s)")
+                        if _try_ytdlp_download(target_url):
+                            logger.info(f"Successfully downloaded audio from SoundCloud for '{search_term}' ({video_id})")
+                            return out_file
+                    except Exception as candidate_err:
+                        logger.debug(f"Candidate '{e.get('title')}' failed: {candidate_err}. Trying next candidate...")
+
+        except Exception as e:
+            logger.warning(f"SoundCloud fallback search failed for '{search_term}': {e}")
 
     logger.error(f"Failed to download audio for '{title}' ({video_id}) across all available sources.")
     return None
