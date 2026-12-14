@@ -517,13 +517,14 @@ def search_track_candidates_sync(query: str, limit: int = 5, requester: str = "A
                     artist=item["artist"],
                     album=item["album"],
                 ))
-                if len(results) >= limit:
-                    return results
+            # Skip full yt-dlp web scrape whenever YTMusic already gave good results
+            if len(results) >= min(3, limit):
+                return results
         except Exception as e:
             logger.warning(f"YTMusic candidate search failed for '{query}': {e}")
 
-    # Fill remaining slots from ranked YouTube search if needed
-    if len(results) < limit:
+    # Fill remaining slots from ranked YouTube search only when YTMusic returned < 3 hits
+    if len(results) < min(3, limit):
         yt_candidates = _search_youtube_ranked(query, requester)
         for sc, c in yt_candidates:
             if sc <= -990.0 and results:

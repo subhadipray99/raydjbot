@@ -1016,7 +1016,7 @@ async def handle_audio_search(request: web.Request) -> web.Response:
     try:
         tracks = await asyncio.wait_for(
             asyncio.to_thread(search_track_candidates_sync, q, limit, "Search"),
-            timeout=9.0,
+            timeout=4.5,
         )
     except Exception as e:
         logger.warning(f"[WebServer] /audio/search failed for '{q}': {e}")
@@ -1026,11 +1026,29 @@ async def handle_audio_search(request: web.Request) -> web.Response:
             headers={"Access-Control-Allow-Origin": "*"},
         )
 
+    async def _get_card_thumb(t):
+        try:
+            res = await _fetch_thumb_b64(thumb_url=t.thumbnail or "", q=t.query or t.title, track_id=t.id, size=20)
+            return res[1] if res else ""
+        except Exception:
+            return ""
+
+    thumb_b64s = [""] * len(tracks)
+    if tracks:
+        try:
+            thumb_b64s = await asyncio.wait_for(
+                asyncio.gather(*[_get_card_thumb(t) for t in tracks], return_exceptions=True),
+                timeout=1.8,
+            )
+        except Exception:
+            thumb_b64s = [""] * len(tracks)
+
     cards = []
-    for t in tracks:
+    for idx, t in enumerate(tracks):
         _, hit = _lookup_cached_audio(t.query or t.title, t.id)
         dur = int(hit[2]) if hit else int(t.duration_sec or 200)
         m, s = divmod(dur, 60)
+        tb64 = thumb_b64s[idx] if (idx < len(thumb_b64s) and isinstance(thumb_b64s[idx], str)) else ""
         cards.append({
             "id": t.id,
             "title": t.title,
@@ -1041,6 +1059,8 @@ async def handle_audio_search(request: web.Request) -> web.Response:
             "query": t.query or f"{t.title} {t.artist}".strip(),
             "accent": _pick_track_accent(t.id or t.title),
             "thumbnail": t.thumbnail or "",
+            "thumb_size": 20 if tb64 else 0,
+            "thumb_b64": tb64,
             "ready": hit is not None,
         })
 
@@ -1269,14 +1289,27 @@ async def handle_audio_ready_catalog(request: web.Request) -> web.Response:
         if mp3_path and mp3_path not in seen_paths and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 10000:
             seen_paths.add(mp3_path)
             extra = _play_query_extra.get(norm_key) or {}
+            orig_q = _play_query_orig.get(norm_key, extra.get("query", norm_key))
+            tid = extra.get("id", "")
+            t_key = _make_cache_key(orig_q, tid)
+            tb64 = _thumb_b64_cache.get(f"20:{t_key}", "") or _thumb_b64_cache.get(f"20:{norm_key}", "")
+            if not tb64:
+                try:
+                    t_res = await _fetch_thumb_b64(thumb_url=extra.get("thumbnail", ""), q=orig_q, track_id=tid, size=20)
+                    if t_res:
+                        tb64 = t_res[1]
+                except Exception:
+                    pass
             ready_tracks.append({
-                "id": extra.get("id", ""),
-                "query": _play_query_orig.get(norm_key, extra.get("query", norm_key)),
+                "id": tid,
+                "query": orig_q,
                 "title": title,
                 "artist": extra.get("artist", ""),
                 "album": extra.get("album", ""),
                 "accent": extra.get("accent", _pick_track_accent(title)),
                 "duration": int(duration_sec),
+                "thumb_size": 20 if tb64 else 0,
+                "thumb_b64": tb64,
             })
     return web.json_response(
         {"ok": True, "count": len(ready_tracks), "tracks": ready_tracks},
@@ -1290,7 +1323,7 @@ async def _prewarm_starter_catalog_loop():
     for q in STARTER_CATALOG_WARM_QUERIES:
         try:
             await _resolve_query_audio(q, "AutoDJ")
-            await _fetch_thumb_b64(q=q, size=32)
+            await _fetch_thumb_b64(q=q, size=20)
         except Exception as e:
             logger.debug(f"[WebServer] Starter prewarm failed for '{q}': {e}")
         await asyncio.sleep(1.5)
