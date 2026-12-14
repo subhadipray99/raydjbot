@@ -517,6 +517,8 @@ def search_track_candidates_sync(query: str, limit: int = 5, requester: str = "A
                     artist=item["artist"],
                     album=item["album"],
                 ))
+                if len(results) >= limit:
+                    return results
             # Skip full yt-dlp web scrape whenever YTMusic already gave good results
             if len(results) >= min(3, limit):
                 return results

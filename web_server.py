@@ -1026,6 +1026,8 @@ async def handle_audio_search(request: web.Request) -> web.Response:
             headers={"Access-Control-Allow-Origin": "*"},
         )
 
+    tracks = (tracks or [])[:limit]
+
     async def _get_card_thumb(t):
         try:
             res = await _fetch_thumb_b64(thumb_url=t.thumbnail or "", q=t.query or t.title, track_id=t.id, size=20)
@@ -1038,7 +1040,7 @@ async def handle_audio_search(request: web.Request) -> web.Response:
         try:
             thumb_b64s = await asyncio.wait_for(
                 asyncio.gather(*[_get_card_thumb(t) for t in tracks], return_exceptions=True),
-                timeout=1.8,
+                timeout=2.8,
             )
         except Exception:
             thumb_b64s = [""] * len(tracks)
